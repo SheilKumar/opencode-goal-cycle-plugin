@@ -219,10 +219,27 @@ response tells the coordinator to ask the user how to proceed.
 - `session.deleted` clears timers and all storage keys for the session.
 - Per-session goal/archive mutations (tools, commands, RPC, events, idle/continuation) are
   serialized by a keyed async lock around each load-modify-save and its `updated` publish, so
-  concurrent writers cannot lose updates. The lock releases on errors, does not block other
-  sessions, and is never held across external `ctx.session.prompt`/`synthetic` sends. Event
-  handlers are dispatched concurrently across sessions while preserving per-session event order,
-  and idle/continuation handlers re-check busy/retry state under the lock before mutating.
+  concurrent writers within one server plugin instance cannot lose updates. Read-only snapshots
+  (RPC `get`/`history`, `/goal-cycle` `status`/`plan`/`history` commands, and
+  `get_goal_cycle`/`get_goal_cycle_history` tools) are taken under the same per-session lock, so
+  they observe a consistent before-or-after goal/archive state and never a torn intermediate pair.
+  The lock releases on errors, does not block other sessions, and is never held across external
+  `ctx.session.prompt`/`synthetic` sends. Event handlers are dispatched concurrently across
+  sessions while preserving per-session event order, and idle/continuation handlers re-check
+  busy/retry state under the lock before mutating.
+
+### Concurrency scope
+
+The per-session keyed async lock is in-memory and serializes goal/archive read-modify-write
+mutations, their `updated` publish, and read-only snapshots within a single server plugin instance
+(process). It does not
+coordinate separate lock instances or separate server processes: `ctx.storage` (`StorageDomain`)
+provides only `get`, `set`, `remove`, and `scan` — no conditional write, compare-and-swap, or
+transaction primitive — so there is no safe way for the plugin to coordinate multiple server
+processes sharing the same storage. The plugin deliberately does not add a storage-based
+pseudo-lock. Multi-process or shared-storage writers therefore remain last-writer-wins and
+unsupported; run a single server process per storage scope, or ensure only one process writes a
+session's keys.
 
 ## TUI
 
@@ -238,7 +255,8 @@ The TUI plugin (`./tui`):
   clickable actions, plus `Esc` to close.
 - Appends the more detailed **Goal Cycle** block to `sidebar.content` with the status badge, phase,
   cycle counter, auto-turns, live elapsed time, selected models, and the latest cycle summary / stop
-  reason / objective.
+  reason / objective. Closed goals show closed progress (`cycle N`) without a retained phase,
+  matching the prompt-footer pill and the Desktop GUI.
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
 - Loads each session's state lazily, deduplicating concurrent loads and reusing a successful initial
@@ -321,7 +339,7 @@ python3 -m py_compile .github/scripts/release.py
 - `src/prompts.ts` — coordinator workflow prompt, session instruction block, continuation and
   wrap-up prompts.
 - `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
-  report formatting.
+  report formatting; consumes the shared pure formatting helpers in `gui/shared.cjs`.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
 - `src/lock.ts` — dependency-free keyed async lock that serializes per-session mutations.
 - `src/validate.ts` — tool input coercion helpers.
@@ -330,6 +348,10 @@ python3 -m py_compile .github/scripts/release.py
   command palette entries.
 - `gui/plugin.toml`, `gui/init.js` — OpenCode Desktop GUI plugin: composer pill and detail
   popover backed by the `goal-cycle` RPC.
+- `gui/shared.cjs` — dependency-free pure formatting helpers shared by the Desktop GUI
+  (`gui/init.js`), the state machine (`src/state.ts`), and the TUI/shared view layer
+  (`src/view.ts`): elapsed time, truncation, closed-status detection, status badge/progress,
+  dialog detail length, and models/plan/latest-cycle lines.
 
 `npm test` runs the TypeScript tests directly with Node's native type stripping and
 `node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.

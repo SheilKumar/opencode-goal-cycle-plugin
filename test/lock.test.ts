@@ -99,6 +99,31 @@ describe("KeyedLock", () => {
     assert.equal(lock.size, 0);
   });
 
+  it("does not coordinate across separate KeyedLock instances (in-memory scope)", async () => {
+    const lockA = new KeyedLock();
+    const lockB = new KeyedLock();
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+
+    const runningA = lockA.run("session-a", async () => {
+      await gateA;
+      return "a";
+    });
+
+    try {
+      assert.equal(lockA.isPending("session-a"), true);
+      assert.equal(lockB.isPending("session-a"), false);
+      // lockB is independent and must not wait for lockA's in-flight work.
+      assert.equal(await withTimeout(lockB.run("session-a", () => "b"), 200, "independent lock blocked"), "b");
+    } finally {
+      releaseA();
+      assert.equal(await runningA, "a");
+    }
+    assert.equal(lockA.size, 0);
+  });
+
   it("keeps an entry while work is queued and removes it once idle", async () => {
     const lock = new KeyedLock();
     let release!: () => void;
