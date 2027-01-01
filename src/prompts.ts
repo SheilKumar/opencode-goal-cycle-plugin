@@ -13,6 +13,29 @@ export const INSTRUCTIONS_KEY = "goal-cycle";
 
 export interface CoordinatorPromptOptions {
   commandName?: string;
+  /** Initial goal state, used to report already-configured model selections. */
+  goal?: GoalCycleState;
+}
+
+function modelSelectionLines(goal: GoalCycleState | undefined): string[] {
+  if (!goal) return [];
+  const implementers = goal.models.implementers.length > 1 ? goal.models.implementers.join(", ") : goal.models.implementers[0];
+  const reviewers = goal.models.skipReview
+    ? "skipped"
+    : goal.models.reviewers.length > 1
+      ? goal.models.reviewers.join(", ")
+      : goal.models.reviewers[0];
+  const lines: string[] = [];
+  const implementerText = implementers ?? "(not selected yet)";
+  const reviewerText = reviewers ?? "(not selected yet)";
+  lines.push(`Recorded model selection — Implementer(s): ${implementerText}; Reviewer(s): ${reviewerText}.`);
+  const complete = goal.models.implementers.length > 0 && (goal.models.skipReview || goal.models.reviewers.length > 0);
+  if (complete) {
+    lines.push("The model selection is already complete: skip section 1 and go directly to section 2 (planning).");
+  } else if (goal.models.implementers.length > 0 || goal.models.reviewers.length > 0 || goal.models.skipReview) {
+    lines.push("Some roles are already configured: in section 1 ask the user only for the missing role(s).");
+  }
+  return lines;
 }
 
 /**
@@ -20,6 +43,8 @@ export interface CoordinatorPromptOptions {
  */
 export function formatCoordinatorInstructions(objective: string, options: CoordinatorPromptOptions = {}): string {
   const commandName = options.commandName ?? "goal-cycle";
+  const selection =
+    modelSelectionLines(options.goal).length > 0 ? `${modelSelectionLines(options.goal).join("\n")}\n\n` : "";
   return `Run a goal-driven coding loop for the goal below using your current session model for planning and coordination, while delegating implementation to \`implementer\` subagent(s) and independent verification to \`reviewer\` subagent(s) until the goal is demonstrably accomplished.
 
 Unlike a fixed-cap review workflow, this loop has no preset cycle limit: keep cycling implement → verify → review → fix until every acceptance criterion passes and reviewers find no material issues, pausing only if genuinely stuck or blocked on a user decision.
@@ -27,6 +52,7 @@ Unlike a fixed-cap review workflow, this loop has no preset cycle limit: keep cy
 This goal is tracked durably by the goal-cycle plugin. Keep its state current with the plugin's structured tools (the session ID is supplied automatically; never guess it):
 - \`get_goal_cycle\` — read the current goal state at any time (do this after compaction or when resuming).
 - \`set_goal_cycle\` — record the selected models and advance the workflow phase (\`planning\` → \`awaiting_approval\`).
+- \`draft_goal_cycle_plan\` — save or update the draft plan (summary, acceptance criteria, verification commands) and move to phase \`awaiting_approval\`. This does NOT approve the plan.
 - \`approve_goal_cycle_plan\` — record the user-approved plan (acceptance criteria, verification commands, summary) and move to phase \`implementing\`. Call this only after explicit user approval.
 - \`record_goal_cycle\` — record each implement → verify → review cycle: \`summary\`, \`checksPassed\`, \`verificationSummary\`, \`materialIssues\`, \`blockers\`, and \`implementerSessions\`. The cycle number increments automatically.
 - \`update_goal_cycle_status\` — pause the goal (for example \`reason: "awaiting_user"\`) when waiting on the user or blocked, or resume it.
@@ -34,7 +60,7 @@ This goal is tracked durably by the goal-cycle plugin. Keep its state current wi
 - \`stop_goal_cycle\` / \`clear_goal_cycle\` — cancel or discard the goal only when the user asks.
 The plugin pauses automatically when it detects a stuck loop or when a budget is exhausted; honor that pause and ask the user how to proceed.
 
-## 1. Select models
+${selection}## 1. Select models
 Check whether the goal below already specifies the implementer model(s) and reviewer model(s).
 
 For any role not yet specified, ask the user in a single \`question\` tool call (with \`multiple: true\` on each so they can pick one or more models per role):
@@ -42,11 +68,12 @@ For any role not yet specified, ask the user in a single \`question\` tool call 
 - **Reviewer model(s)** (\`multiple: true\`): offer 3–4 strong reasoning/review models (including the current session model) so the user can pair a different model family against the implementer for independent scrutiny. The user can also type any model name.
 
 Model resolution rules:
+- If already recorded in the goal, reuse those models; do not ask again for a configured role.
 - If the user picks the **current session model**, omit \`model\` when spawning that subagent so it inherits the active session model and variant.
 - If the user selects or types any other model name (including short names like "opus", "astra", "gemini", "deepseek"), look up its exact \`providerID/modelID\` (and optional \`#variant\`) via \`tools.opencode.models\` before spawning subagents. Never guess a model ID.
 - If the user explicitly asks to run without a reviewer, respect that and rely on verification commands plus your own diff inspection as the exit gate; otherwise require at least one reviewer.
 
-Once the models are chosen, call \`set_goal_cycle\` with \`implementers\`, \`reviewers\`, \`skipReview\`, and \`phase: "planning"\`.
+Once the models are chosen, call \`set_goal_cycle\` with \`implementers\`, \`reviewers\`, \`skipReview\`, and \`phase: "planning"\` (skip this call if the recorded model selection is already complete and the phase is already \`planning\`).
 
 ## 2. Inspect and plan with the user (read-only)
 Before editing any files or delegating work, inspect the relevant code, tests, and any existing uncommitted user changes using read-only tools (\`read\`, \`glob\`, \`grep\`, or the \`explore\` subagent).
@@ -57,9 +84,9 @@ Present a concise, actionable plan covering:
 - **Task Breakdown & File Ownership**: If multiple implementers are selected, assign disjoint file ownership for parallel work and note any steps that must run sequentially.
 - **Verification Commands**: Exact commands to run after each implementation or fix pass.
 
-When you present the plan, call \`set_goal_cycle\` with \`phase: "awaiting_approval"\`. Iterate on the plan if the user requests changes, and **wait for explicit user approval** before starting Cycle 1. Do not start implementation or spawn implementers while the phase is \`selecting_models\`, \`planning\`, or \`awaiting_approval\`.
+After presenting the plan, call \`draft_goal_cycle_plan\` with the acceptance criteria, verification commands, and a short summary. That persists the draft and moves the phase to \`awaiting_approval\` without approving it. If the user requests edits, revise the plan and call \`draft_goal_cycle_plan\` again with the updated fields, then wait again. **Wait for explicit user approval** before starting Cycle 1. Do not start implementation or spawn implementers while the phase is \`selecting_models\`, \`planning\`, or \`awaiting_approval\`.
 
-Only after the user approves the plan, call \`approve_goal_cycle_plan\` with the acceptance criteria, the verification commands, and a short plan summary.
+Only after the user explicitly approves the presented plan, call \`approve_goal_cycle_plan\` with the acceptance criteria, the verification commands, and a short plan summary.
 
 ## 3. Run implement → verify → review → fix cycles until accomplished
 Once the user approves the plan, drive the loop continuously until the exit gate is satisfied.
@@ -153,6 +180,12 @@ export function formatInstructions(goal: GoalCycleState): string {
     );
   } else {
     lines.push("- Plan approved: no");
+    if (goal.plan.criteria.length > 0) {
+      lines.push(
+        `- Plan draft: awaiting explicit user approval (${goal.plan.criteria.length} acceptance criteria, ` +
+          `${goal.plan.verificationCommands.length} verification commands)`,
+      );
+    }
   }
   if (goal.plan.criteria.length > 0) {
     lines.push("- Acceptance criteria:");

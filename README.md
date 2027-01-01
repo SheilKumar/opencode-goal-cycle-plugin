@@ -77,9 +77,11 @@ TUI.
 | Command | Behavior |
 | --- | --- |
 | `/goal-cycle` | Show the current goal-cycle status. |
-| `/goal-cycle <objective>` | Start a new goal cycle and send the coordinator workflow prompt. Rejected while an open goal exists (use `replace`, `edit`, or `clear`). |
-| `/goal-cycle edit <objective>` | Update the objective and reset plan approval (phase returns to `planning`). |
-| `/goal-cycle replace <objective>` | Archive/cancel the current goal and start a new one. |
+| `/goal-cycle <objective> [flags]` | Start a new goal cycle and send the coordinator workflow prompt. Rejected while an open goal exists (use `replace`, `edit`, or `clear`). |
+| `/goal-cycle edit <objective> [flags]` | Update the objective/models and reset plan approval when the objective changes (phase returns to `planning`). |
+| `/goal-cycle replace <objective> [flags]` | Archive/cancel the current goal and start a new one. |
+| `/goal-cycle models [flags]` | Update the implementer/reviewer model selection without changing the objective or approved plan. |
+| `/goal-cycle plan` | Show the persisted draft or approved plan (summary, acceptance criteria, verification commands). |
 | `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). |
 | `/goal-cycle pause` | Pause the goal immediately (`stopReason: "user_paused"`). |
 | `/goal-cycle resume` | Resume a paused, interrupted, or limited goal and send a continuation prompt. Refuses goals closed as `complete`, `unmet`, or stopped. |
@@ -90,13 +92,43 @@ TUI.
 The first word of the argument text selects a subcommand. To start a goal whose first word is a
 subcommand name (for example `resume the migration`), use `/goal-cycle replace resume the migration`.
 
+Start, `edit`, and `replace` accept model-selection flags so you can choose models directly instead of
+answering the coordinator's model question:
+
+```sh
+/goal-cycle Ship the feature --implementer anthropic/claude-sonnet-5-5 --reviewer openai/gpt-6
+/goal-cycle Ship the feature --implementer a --implementer b --reviewer c   # multiple per role
+/goal-cycle Ship the feature --skip-review                                 # no reviewer
+/goal-cycle models --implementer impl-a --reviewer rev-b                   # change models later
+```
+
+When the selected models fill both roles (implementer plus reviewer or `--skip-review`), the goal
+starts directly in phase `planning` and the coordinator skips model selection. Missing roles are
+still collected through the `question` tool. Model flags may be repeated; quoted values and
+`--flag=value` syntax are supported.
+
+### Workflow stages
+
+1. **Select models** — if not supplied with flags/defaults; stored on the goal.
+2. **Plan (read-only, hard gate)** — the coordinator inspects the repo, presents a plan, saves it
+   with `draft_goal_cycle_plan`, and waits in phase `awaiting_approval`. Users can request edits;
+   the coordinator revises and calls `draft_goal_cycle_plan` again. Implementation cannot start
+   until the user explicitly approves and the coordinator calls `approve_goal_cycle_plan`.
+3. **Implement → verify → review → fix cycles** — the coordinator runs the implementer subagents
+   with the selected implementer model(s), verifies integrated checks, runs fresh reviewer
+   subagents with the selected reviewer model(s) unless review is skipped, reconciles findings,
+   and records each cycle with `record_goal_cycle`. Cycles repeat until the exit gate passes.
+4. **Close** — `complete_goal_cycle` with evidence (`status: "complete"`) or a blocker
+   (`status: "unmet"`).
+
 ### Tools
 
 | Tool | Purpose |
 | --- | --- |
 | `get_goal_cycle` | Read the full goal state (status, phase, cycle, plan, models, implementer sessions, latest cycle). |
 | `get_goal_cycle_history` | Read the current goal and archived goal cycles. |
-| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. |
+| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Selecting complete model roles while in `selecting_models` advances to `planning`. |
+| `draft_goal_cycle_plan` | Save or update the draft plan (`criteria`, `verificationCommands`, `summary`) and move to `awaiting_approval` without approving. Omitted fields keep their previous draft values. |
 | `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. |
 | `record_goal_cycle` | Record one cycle: `summary`, `checksPassed`, `verificationSummary`, `materialIssues`, `blockers`, `implementerSessions`, optional `cycle`. Triggers the stuck-loop pause when applicable. |
 | `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming from a restricted agent (`plan`) is refused unless `allow_goal_execution_from_plan` is true. |
