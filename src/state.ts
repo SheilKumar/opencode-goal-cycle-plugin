@@ -489,6 +489,21 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
     );
   }
 
+  if (
+    input.models &&
+    !goal.models.skipReview &&
+    input.models.skipReview !== undefined &&
+    Boolean(input.models.skipReview) &&
+    (goal.cycle > 0 || goal.cycles.length > 0)
+  ) {
+    throw new GoalCycleError(
+      "invalid",
+      "skipReview cannot be enabled after implementation cycles were recorded " +
+        `(cycle ${Math.max(goal.cycle, goal.cycles.length)}). Complete this goal with review enabled, ` +
+        "or start a new goal with skipReview set at creation.",
+    );
+  }
+
   const changes: string[] = [];
   let mutated = false;
   const limitsBefore = JSON.stringify([
@@ -819,7 +834,7 @@ export function evaluateExitGate(goal: GoalCycleState, evidence: string | null |
     if (!goal.models.skipReview && latest.materialIssues > 0) {
       issues.push(
         `Latest cycle (cycle ${latest.cycle}) has ${latest.materialIssues} unresolved material review issue(s); ` +
-          "fix them (or let the user explicitly skip review) before completing.",
+          "fix them and record a passing cycle before completing.",
       );
     }
   }
