@@ -6,6 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2027-01-01
+
+### Breaking changes
+- prevent late skipReview from bypassing the exit gate
+
+### Fixed
+- Remove unreachable wrap-up prompt branches
+- Retry TUI initial load after transient failure
+- Determine Desktop GUI closed state from status
+- Prompt completion when the exit gate is already met
+- Reset plan approval when leaving implementation phases
+- Archive cleared goals as closed
+- Serialize per-session goal mutations with a keyed lock
+- Make update_goal_cycle_status atomic
+- Enforce restricted agents across goal-cycle tools
+- Prevent late skipReview from bypassing the exit gate
+
 ### Changed
 - Remove unreachable `usage_limit` and `stuck` branches from `formatWrapUpPrompt` and derive
   `WrapUpKind` from `ContinuationWrapUp`, so the wrap-up prompt kinds match every value passed at
@@ -109,7 +126,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.4.0...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.0...main
+[1.0.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.0
 [0.4.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.2.0
