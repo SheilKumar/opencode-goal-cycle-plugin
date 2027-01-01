@@ -49,6 +49,7 @@ async function startAndApprove(server: RunningServer, sessionID = SESSION): Prom
   await server.callTool("set_goal_cycle", { phase: "awaiting_approval" }, { sessionID });
   await approvePlan(server, sessionID);
   server.mock.prompts.length = 0;
+  server.mock.synthetics.length = 0;
 }
 
 function lastPrompt(server: RunningServer) {
@@ -57,15 +58,21 @@ function lastPrompt(server: RunningServer) {
   return prompt;
 }
 
+function lastSynthetic(server: RunningServer) {
+  const synthetic = server.mock.synthetics.at(-1);
+  assert.ok(synthetic, "expected a synthetic message to have been sent");
+  return synthetic;
+}
+
 interface PromptGate {
   calls: Array<{ sessionID: string; text: string }>;
   pending: Array<{ resolve: () => void; reject: (error: Error) => void }>;
 }
 
-/** Replace the session prompt API with manually settled promises so tests can act while a prompt is in flight. */
-function gateSessionPrompts(server: RunningServer): PromptGate {
+/** Replace the session synthetic-message API with manually settled promises so tests can act while a continuation is in flight. */
+function gateSessionSynthetics(server: RunningServer): PromptGate {
   const gate: PromptGate = { calls: [], pending: [] };
-  server.mock.mockSession.prompt = (input) => {
+  server.mock.mockSession.synthetic = (input) => {
     gate.calls.push({ sessionID: input.sessionID, text: input.text });
     return new Promise((resolve, reject) => {
       gate.pending.push({
@@ -213,13 +220,13 @@ describe("plugin registration", () => {
   it("disposes registrations, aborts the event stream, and clears timers on cleanup", async () => {
     const server = await boot({ min_continue_interval_seconds: 0.05 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await server.cleanup();
     cleanups.pop();
     assert.equal(server.mock.bus.closedCount, 1);
-    assert.deepEqual(server.mock.disposed.sort(), ["agent", "command", "rpc", "tool"]);
+    assert.deepEqual(server.mock.disposed.sort(), ["agent", "command", "rpc", "session.hook", "tool"]);
     await wait(80);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
   });
 });
 
@@ -528,12 +535,15 @@ describe("custom command_name interpolation", () => {
     assert.doesNotMatch(coordinator, /\/goal-cycle/);
 
     await server.callTool("approve_goal_cycle_plan", { criteria: ["done"] }, { sessionID: SESSION });
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK); // first continuation (auto-turn 1 of 1)
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    assert.equal(server.mock.synthetics.length, 1);
+    assert.match(lastSynthetic(server).text, /Continue the active goal cycle/);
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK); // budget-limited wrap-up
-    const wrapUp = lastPrompt(server).text;
+    const wrapUp = lastSynthetic(server).text;
     assert.match(wrapUp, /Reason: max_auto_turns/);
     assert.match(wrapUp, /`\/goal resume`/);
     assert.doesNotMatch(wrapUp, /\/goal-cycle/);
@@ -1006,19 +1016,21 @@ describe("RPC handlers", () => {
     assert.deepEqual(pausedMissing, { goal: null });
 
     server.mock.prompts.length = 0;
+    server.mock.synthetics.length = 0;
     const resumed = await server.callRpc("resume", { sessionID: SESSION });
     assert.equal(resumed.goal.status, "active");
     assert.equal(resumed.error, undefined);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0, "no continuation before plan approval");
+    assert.equal(server.mock.synthetics.length, 0, "no continuation before plan approval");
 
     await approvePlan(server);
     server.mock.prompts.length = 0;
+    server.mock.synthetics.length = 0;
     const resumedApproved = await server.callRpc("resume", { sessionID: SESSION });
     assert.equal(resumedApproved.goal.status, "active");
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 1);
-    assert.match(lastPrompt(server).text, /Continue the active goal cycle/);
+    assert.equal(server.mock.synthetics.length, 1);
+    assert.match(lastSynthetic(server).text, /Continue the active goal cycle/);
 
     const withReason = await server.callRpc("pause", { sessionID: SESSION, reason: "awaiting_user" });
     assert.equal(withReason.goal.stopReason, "awaiting_user");
@@ -1057,34 +1069,40 @@ describe("event loop and auto-continuation", () => {
     const server = await boot();
     await startGoal(server, "Goal");
     server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
 
     await server.callTool("set_goal_cycle", { phase: "awaiting_approval" }, { sessionID: SESSION });
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 0);
   });
 
-  it("auto-continues after a finished turn once the plan is approved", async () => {
+  it("auto-continues as a hidden synthetic message after the session goes idle once the plan is approved", async () => {
     const server = await boot();
     await startAndApprove(server);
+    // The real runner fires the idle hook before publishing execution.succeeded, while busy is still true.
+    await server.emitEvent({ type: "session.execution.started", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
     await wait(TICK);
 
-    assert.equal(server.mock.prompts.length, 1);
-    const prompt = lastPrompt(server);
-    assert.equal(prompt.delivery, "queue");
-    assert.match(prompt.text, /\[goal-cycle\] Continue the active goal cycle/);
-    assert.match(prompt.text, /Phase: implementing \| Cycle 0 of unlimited \| Auto-turn 1 of 25/);
-    assert.match(prompt.text, /Acceptance criteria:/);
-    assert.match(prompt.text, /1\. All tests pass/);
-    assert.match(prompt.text, /Verification commands:/);
-    assert.match(prompt.text, /- npm test/);
-    assert.match(prompt.text, /Next step: Implement or fix the confirmed issues/);
-    assert.match(prompt.text, /Call `complete_goal_cycle`/);
+    assert.equal(server.mock.synthetics.length, 1);
+    assert.equal(server.mock.prompts.length, 0, "continuations must not queue user prompts into the chat");
+    const message = lastSynthetic(server);
+    assert.equal(message.sessionID, SESSION);
+    assert.equal(message.description, undefined, "continuations stay hidden from the timeline");
+    assert.equal(message.metadata?.source, "goal-cycle");
+    assert.match(message.text, /\[goal-cycle\] Continue the active goal cycle/);
+    assert.match(message.text, /Phase: implementing \| Cycle 0 of unlimited \| Auto-turn 1 of 25/);
+    assert.match(message.text, /Acceptance criteria:/);
+    assert.match(message.text, /1\. All tests pass/);
+    assert.match(message.text, /Verification commands:/);
+    assert.match(message.text, /- npm test/);
+    assert.match(message.text, /Next step: Implement or fix the confirmed issues/);
+    assert.match(message.text, /Call `complete_goal_cycle`/);
 
     const goal = await server.currentGoal(SESSION);
     assert.equal(goal?.autoTurns, 1);
@@ -1093,12 +1111,37 @@ describe("event loop and auto-continuation", () => {
     assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.autoTurns, 1);
   });
 
+  it("waits for a running subagent instead of queueing continuations into the main chat", async () => {
+    const server = await boot({ min_continue_interval_seconds: 0 });
+    await startAndApprove(server);
+    await server.emitIdle(SESSION, [
+      {
+        kind: "subagent",
+        sessionID: SESSION,
+        childSessionID: "ses_implementer",
+        agent: "implementer",
+        description: "Implement the feature",
+      },
+    ]);
+    await wait(TICK);
+    assert.equal(server.mock.synthetics.length, 0, "no continuation while a subagent is still running");
+    assert.equal((await server.currentGoal(SESSION))?.autoTurns, 0);
+
+    // A descendant-owned shell is listed for information only and does not block this session's continuation.
+    await server.emitIdle(SESSION, [
+      { kind: "shell", sessionID: "ses_implementer", shellID: "shell_1", command: "npm test" },
+    ]);
+    await wait(TICK);
+    assert.equal(server.mock.synthetics.length, 1, "continuation resumes once owned work is finished");
+    assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
+  });
+
   it("respects auto_continue=false", async () => {
     const server = await boot({ auto_continue: false });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 0);
   });
 
@@ -1106,44 +1149,45 @@ describe("event loop and auto-continuation", () => {
     const server = await boot();
     await startAndApprove(server);
     await server.emitEvent({ type: "session.agent.selected", data: { sessionID: SESSION, agent: "plan" } });
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
 
     await server.emitEvent({ type: "session.agent.selected", data: { sessionID: SESSION, agent: "build" } });
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 1);
+    assert.equal(server.mock.synthetics.length, 1);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
   });
 
   it("budget-limits at max_auto_turns and sends a wrap-up prompt without looping", async () => {
     const server = await boot({ max_auto_turns: 1 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 1);
+    assert.equal(server.mock.synthetics.length, 1);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
 
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK);
     const goal = await server.currentGoal(SESSION);
     assert.equal(goal?.status, "budgetLimited");
     assert.equal(goal?.stopReason, "max_auto_turns");
     assert.equal(goal?.closedAt, null);
-    assert.equal(server.mock.prompts.length, 1);
-    assert.match(lastPrompt(server).text, /paused automatically/);
-    assert.match(lastPrompt(server).text, /Reason: max_auto_turns/);
-    assert.match(lastPrompt(server).text, /budget is exhausted/);
+    assert.equal(server.mock.synthetics.length, 1);
+    assert.equal(lastSynthetic(server).description, "Goal cycle paused: max_auto_turns");
+    assert.match(lastSynthetic(server).text, /paused automatically/);
+    assert.match(lastSynthetic(server).text, /Reason: max_auto_turns/);
+    assert.match(lastSynthetic(server).text, /budget is exhausted/);
     assert.match(server.instructionsText(SESSION) ?? "", /Status: budgetLimited/);
     assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.status, "budgetLimited");
 
-    // A subsequent finished turn must not continue or send another wrap-up.
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    // A subsequent idle turn must not continue or send another wrap-up.
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
   });
 
   it("budget-limits when max_duration_seconds elapsed", async () => {
@@ -1155,46 +1199,46 @@ describe("event loop and auto-continuation", () => {
     const stored = JSON.parse(JSON.stringify(goal));
     stored.activeSince = Date.now() - 5_000;
     await server.mock.storage.set(`session/${SESSION}/goal`, stored);
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK);
     const after = await server.currentGoal(SESSION);
     assert.equal(after?.status, "budgetLimited");
     assert.equal(after?.stopReason, "max_duration_seconds");
-    assert.match(lastPrompt(server).text, /Reason: max_duration_seconds/);
-    assert.match(lastPrompt(server).text, /budget is exhausted/);
+    assert.match(lastSynthetic(server).text, /Reason: max_duration_seconds/);
+    assert.match(lastSynthetic(server).text, /budget is exhausted/);
   });
 
   it("pauses on no progress after max_no_progress_turns finished turns without goal changes", async () => {
     const server = await boot({ max_no_progress_turns: 2 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
     assert.equal((await server.currentGoal(SESSION))?.noProgressTurns, 0);
 
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
     let goal = await server.currentGoal(SESSION);
     assert.equal(goal?.status, "active");
     assert.equal(goal?.noProgressTurns, 1);
     assert.equal(goal?.autoTurns, 2);
 
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK);
     goal = await server.currentGoal(SESSION);
     assert.equal(goal?.status, "paused");
     assert.equal(goal?.stopReason, "no_progress");
-    assert.equal(server.mock.prompts.length, 1);
-    assert.match(lastPrompt(server).text, /Reason: no_progress/);
-    assert.match(lastPrompt(server).text, /not converging/);
+    assert.equal(server.mock.synthetics.length, 1);
+    assert.match(lastSynthetic(server).text, /Reason: no_progress/);
+    assert.match(lastSynthetic(server).text, /not converging/);
   });
 
   it("resets no-progress accounting when a goal change happens between continuations", async () => {
     const server = await boot({ max_no_progress_turns: 1 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
 
@@ -1205,7 +1249,7 @@ describe("event loop and auto-continuation", () => {
       { summary: "made progress", checksPassed: false, verificationSummary: "2 failures left" },
       { sessionID: SESSION },
     );
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(TICK);
     const goal = await server.currentGoal(SESSION);
     assert.equal(goal?.status, "active");
@@ -1213,25 +1257,25 @@ describe("event loop and auto-continuation", () => {
     assert.equal(goal?.autoTurns, 2);
   });
 
-  it("pauses after max_prompt_failures when continuation prompts cannot be delivered", async () => {
+  it("pauses after max_prompt_failures when continuation messages cannot be delivered", async () => {
     const server = await boot({ max_prompt_failures: 2 });
     await startAndApprove(server);
-    server.mock.promptError = new Error("prompt admission failed");
+    server.mock.syntheticError = new Error("synthetic admission failed");
 
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(60);
     const goal = await server.currentGoal(SESSION);
     assert.equal(goal?.status, "paused");
     assert.equal(goal?.stopReason, "continuation_failed");
     assert.equal(goal?.continuationFailures, 2);
     assert.equal(goal?.autoTurns, 0);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.match(server.instructionsText(SESSION) ?? "", /Status: paused/);
 
     // No further retries once paused.
-    server.mock.promptError = null;
+    server.mock.syntheticError = null;
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
   });
 
   it("pauses on shutdown interruption and keeps the goal active on supersede", async () => {
@@ -1273,38 +1317,38 @@ describe("event loop and auto-continuation", () => {
     assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.status, "usageLimited");
 
     // No auto-continuation while usage limited.
-    server.mock.prompts.length = 0;
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    server.mock.synthetics.length = 0;
+    await server.emitIdle(SESSION);
     await wait(TICK);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
   });
 
   it("cancels a pending continuation timer when execution starts or a retry is scheduled", async () => {
     const server = await boot({ min_continue_interval_seconds: 0.05 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await server.emitEvent({ type: "session.execution.started", data: { sessionID: SESSION } });
     await wait(90);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 0);
 
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await server.emitEvent({
       type: "session.retry.scheduled",
       data: { sessionID: SESSION, attempt: 1, at: Date.now() + 100 },
     });
     await wait(90);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 0);
   });
 
   it("cleans up timers, tracked state, and storage when a session is deleted", async () => {
     const server = await boot({ min_continue_interval_seconds: 0.05 });
     await startAndApprove(server);
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await server.emitEvent({ type: "session.deleted", data: { sessionID: SESSION } });
     await wait(90);
-    assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal(await loadGoal(server.mock.storage, SESSION), null);
     assert.equal(server.mock.storage.data.size, 0);
     assert.equal(server.mock.rpcEmits.at(-1)?.name, "updated");
@@ -1314,25 +1358,25 @@ describe("event loop and auto-continuation", () => {
   it("ignores events for sessions without goals and unknown event types", async () => {
     const server = await boot();
     await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: "ses_unknown" } });
+    await server.emitIdle("ses_unknown");
     await server.emitEvent({ type: "session.agent.selected", data: { sessionID: "ses_unknown", agent: "plan" } });
     await server.emitEvent({ type: "session.model.selected", data: { sessionID: "ses_unknown" } });
     await wait(TICK);
     assert.equal(server.mock.prompts.length, 0);
+    assert.equal(server.mock.synthetics.length, 0);
     assert.equal(server.mock.rpcEmits.length, 0);
   });
 
   it("skips a scheduled continuation when the session is busy or a retry is pending", async () => {
     for (const variant of ["busy", "retryPending"] as const) {
       const server = await boot({ min_continue_interval_seconds: 0.05 });
-      // Create the goal through tools so no agent is cached for the session yet; the continuation's
+      // Create the goal through tools so no agent is cached for the session yet; the idle hook's
       // resolveAgent() call then performs the session lookup we gate below.
       await server.callTool("set_goal_cycle", { objective: "Goal", phase: "planning" }, { sessionID: SESSION });
       await server.callTool("approve_goal_cycle_plan", { criteria: ["done"] }, { sessionID: SESSION });
-      server.mock.prompts.length = 0;
-      await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+      server.mock.synthetics.length = 0;
 
-      // The continuation timer is now pending (~50ms). Make the session lookup emit an execution/retry
-      // event and only resolve after the event loop has processed it, so runContinuation re-checks its guard.
+      // The session lookup emits an execution/retry event and resolves later, so handleSessionIdle re-checks its guard.
       let lookups = 0;
       server.mock.mockSession.get = (input) => {
         lookups += 1;
@@ -1349,9 +1393,10 @@ describe("event loop and auto-continuation", () => {
         });
       };
 
+      await server.emitIdle(SESSION);
       await wait(120);
-      assert.equal(lookups, 1, `${variant}: continuation should reach resolveAgent exactly once`);
-      assert.equal(server.mock.prompts.length, 0, `${variant}: no continuation prompt may be sent`);
+      assert.equal(lookups, 1, `${variant}: idle handling should reach resolveAgent exactly once`);
+      assert.equal(server.mock.synthetics.length, 0, `${variant}: no continuation may be sent`);
       const goal = await server.currentGoal(SESSION);
       assert.equal(goal?.autoTurns, 0, `${variant}: continuation must not be stamped`);
       assert.equal(goal?.lastContinuationAt, null, `${variant}: continuation must not be stamped`);
@@ -1361,16 +1406,16 @@ describe("event loop and auto-continuation", () => {
   it("does not start a second continuation while one is already in flight", async () => {
     const server = await boot();
     await startAndApprove(server);
-    const gate = gateSessionPrompts(server);
+    const gate = gateSessionSynthetics(server);
 
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await server.emitIdle(SESSION);
     await wait(15);
     assert.equal(gate.calls.length, 1);
     assert.match(gate.calls[0]?.text ?? "", /Continue the active goal cycle/);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
 
-    // A second finished turn while the first continuation prompt is still in flight must not send another one.
-    await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    // A second idle while the first continuation is still in flight must not send another one.
+    await server.emitIdle(SESSION);
     await wait(20);
     assert.equal(gate.calls.length, 1);
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
@@ -1381,7 +1426,7 @@ describe("event loop and auto-continuation", () => {
     assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
   });
 
-  it("pausing or clearing while a continuation prompt is in flight never resurrects the old state (prompt resolves)", async () => {
+  it("pausing or clearing while a continuation is in flight never resurrects the old state (message resolves)", async () => {
     for (const mutation of ["pause", "clear"] as const) {
       const server = await boot();
       await startAndApprove(server);
@@ -1390,8 +1435,8 @@ describe("event loop and auto-continuation", () => {
       stored.continuationFailures = 1;
       await server.mock.storage.set(`session/${SESSION}/goal`, stored);
 
-      const gate = gateSessionPrompts(server);
-      await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+      const gate = gateSessionSynthetics(server);
+      await server.emitIdle(SESSION);
       await wait(15);
       assert.equal(gate.calls.length, 1, mutation);
       assert.match(gate.calls[0]?.text ?? "", /Continue the active goal cycle/);
@@ -1406,23 +1451,23 @@ describe("event loop and auto-continuation", () => {
       await wait(20);
       const goal = await server.currentGoal(SESSION);
       if (mutation === "pause") {
-        assert.equal(goal?.status, "paused", "in-flight prompt resolution must not resurrect the goal");
+        assert.equal(goal?.status, "paused", "in-flight continuation resolution must not resurrect the goal");
         assert.equal(goal?.stopReason, "awaiting_user");
         assert.equal(goal?.continuationFailures, 1, "stale failure reset must not be written back");
         assert.equal(goal?.autoTurns, 1);
       } else {
-        assert.equal(goal, null, "in-flight prompt resolution must not resurrect a cleared goal");
+        assert.equal(goal, null, "in-flight continuation resolution must not resurrect a cleared goal");
       }
     }
   });
 
-  it("stopping or clearing while a continuation prompt is in flight never resurrects the old state (prompt rejects)", async () => {
+  it("stopping or clearing while a continuation is in flight never resurrects the old state (message rejects)", async () => {
     for (const mutation of ["stop", "clear"] as const) {
       const server = await boot();
       await startAndApprove(server);
-      const gate = gateSessionPrompts(server);
+      const gate = gateSessionSynthetics(server);
 
-      await server.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+      await server.emitIdle(SESSION);
       await wait(15);
       assert.equal(gate.calls.length, 1, mutation);
 
@@ -1432,15 +1477,15 @@ describe("event loop and auto-continuation", () => {
         await server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
       }
 
-      gate.pending[0]?.reject(new Error("prompt admission failed"));
+      gate.pending[0]?.reject(new Error("synthetic admission failed"));
       await wait(30);
       const goal = await server.currentGoal(SESSION);
       if (mutation === "stop") {
-        assert.equal(goal?.status, "cancelled", "prompt rejection must not resurrect the stopped goal");
+        assert.equal(goal?.status, "cancelled", "message rejection must not resurrect the stopped goal");
         assert.equal(goal?.stopReason, "user_stopped");
         assert.equal(goal?.continuationFailures, 0, "stale failure accounting must not be written back");
       } else {
-        assert.equal(goal, null, "prompt rejection must not resurrect a cleared goal");
+        assert.equal(goal, null, "message rejection must not resurrect a cleared goal");
       }
       assert.equal(gate.calls.length, 1, `${mutation}: rejection must not reschedule a retry`);
       assert.equal((await server.currentGoal(SESSION))?.status ?? null, mutation === "stop" ? "cancelled" : null);
@@ -1451,23 +1496,25 @@ describe("event loop and auto-continuation", () => {
     // resume: an immediate continuation reply replaces the pending timer instead of duplicating it.
     const resumed = await boot({ min_continue_interval_seconds: 0.05 });
     await startAndApprove(resumed);
-    await resumed.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await resumed.emitIdle(SESSION);
     resumed.mock.prompts.length = 0;
     await resumed.callCommand("goal-cycle", { sessionID: SESSION, text: "resume" });
     await wait(90);
     assert.equal(resumed.mock.prompts.length, 1, "resume must cancel the pending continuation timer");
     assert.match(lastPrompt(resumed).text, /already active/);
+    assert.equal(resumed.mock.synthetics.length, 0, "the cancelled timer must not send a continuation");
     assert.equal((await resumed.currentGoal(SESSION))?.autoTurns, 0);
 
     // edit (unchanged objective keeps the goal continuable, so only cancelTimer prevents a stale continuation).
     const edited = await boot({ min_continue_interval_seconds: 0.05 });
     await startAndApprove(edited);
-    await edited.emitEvent({ type: "session.execution.succeeded", data: { sessionID: SESSION } });
+    await edited.emitIdle(SESSION);
     edited.mock.prompts.length = 0;
     await edited.callCommand("goal-cycle", { sessionID: SESSION, text: "edit Ship feature X" });
     await wait(90);
     assert.equal(edited.mock.prompts.length, 1, "edit must cancel the pending continuation timer");
     assert.match(lastPrompt(edited).text, /objective is unchanged/);
+    assert.equal(edited.mock.synthetics.length, 0, "the cancelled timer must not send a continuation");
     assert.equal((await edited.currentGoal(SESSION))?.autoTurns, 0);
   });
 });
@@ -1528,6 +1575,7 @@ describe("instructions sync", () => {
       mock,
       cleanup,
       emitEvent: async () => undefined,
+      emitIdle: async () => undefined,
       callCommand: async (name, input) => {
         const definition = mock.commands.get(name);
         await definition.execute({ sessionID: input.sessionID, prompt: { text: input.text }, delivery: "queue" });

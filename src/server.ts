@@ -365,13 +365,29 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     return Math.max(0, Math.round(options.minContinueIntervalSeconds * 1000));
   }
 
-  async function sendPromptBestEffort(sessionID: string, text: string): Promise<boolean> {
+  async function sendSyntheticBestEffort(sessionID: string, text: string, description?: string): Promise<boolean> {
     try {
-      await ctx.session.prompt({ sessionID, text, delivery: "queue" });
+      await ctx.session.synthetic({ sessionID, text, ...(description ? { description } : {}) });
       return true;
     } catch {
       return false;
     }
+  }
+
+  /**
+   * True while work owned by this session that will wake it on completion is still
+   * running. The runner calls the idle hook again after that work finishes, so the
+   * continuation must wait instead of queueing prompts behind a running subagent.
+   */
+  function hasBlockingBackground(
+    sessionID: string,
+    background: ReadonlyArray<{ readonly kind: string; readonly sessionID: string }>,
+  ): boolean {
+    return background.some(
+      (work) =>
+        (work.kind === "subagent" || work.kind === "image" || work.kind === "video" || work.kind === "codemode") &&
+        work.sessionID === sessionID,
+    );
   }
 
   // -- auto-continuation -----------------------------------------------------
@@ -405,29 +421,58 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     cancelTimer(goal.sessionID);
     await saveGoal(storage, goal);
     await publish(goal.sessionID, goal);
-    await sendPromptBestEffort(goal.sessionID, formatWrapUpPrompt(goal, decision.wrapUp, options.commandName));
+    await sendSyntheticBestEffort(
+      goal.sessionID,
+      formatWrapUpPrompt(goal, decision.wrapUp, options.commandName),
+      `Goal cycle paused: ${goal.stopReason ?? decision.stopReason}`,
+    );
   }
 
-  async function handleExecutionSucceeded(sessionID: string): Promise<void> {
-    cancelTimer(sessionID);
+  function handleExecutionSucceeded(sessionID: string): void {
+    const entry = ensureTracked(sessionID);
+    entry.busy = false;
+    entry.retryPending = false;
+  }
+
+  /**
+   * Runs when the session is about to go idle with no pending input. This is the
+   * only place auto-continuation is scheduled, so it never races a running
+   * subagent or queues a continuation into an active turn.
+   */
+  async function handleSessionIdle(
+    sessionID: string,
+    background: ReadonlyArray<{ readonly kind: string; readonly sessionID: string }>,
+  ): Promise<void> {
     if (!options.autoContinue) return;
+    if (continuing.has(sessionID)) return;
+    if (hasBlockingBackground(sessionID, background)) return;
+    // The idle hook runs just before the execution settles, so `session.execution.succeeded`
+    // (which clears this flag) has not been published yet. The session is idle by definition here.
+    ensureTracked(sessionID).busy = false;
     const goal = await loadGoal(storage, sessionID);
     if (!goal || goal.status !== "active") return;
     if (!goal.plan.approved || !isContinuablePhase(goal.phase)) return;
     applyOptionLimits(goal, options);
     const agent = await resolveAgent(sessionID);
     if (isRestrictedAgent(agent)) return;
+    if (continuing.has(sessionID)) return;
+
+    // Reload after the async lookups: the goal may have been paused, stopped, cleared, or replaced meanwhile.
+    const current = await loadGoal(storage, sessionID);
+    if (!current || current.status !== "active") return;
+    if (!current.plan.approved || !isContinuablePhase(current.phase)) return;
+    applyOptionLimits(current, options);
 
     const now = clock();
-    accountContinuationProgress(goal);
-    const decision = evaluateAutoContinuation(goal, options, now);
+    accountContinuationProgress(current);
+    const decision = evaluateAutoContinuation(current, options, now);
     if (decision.action === "skip") return;
     if (decision.action === "pause") {
-      await pauseForDecision(goal, decision, now);
+      await pauseForDecision(current, decision, now);
       return;
     }
     // Persist the no-progress accounting without touching `updatedAt` (which tracks goal progress).
-    await saveGoal(storage, goal);
+    await saveGoal(storage, current);
     scheduleContinuation(sessionID, continuationDelayMs());
   }
 
@@ -462,7 +507,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       await saveGoal(storage, goal);
       await publish(sessionID, goal);
       try {
-        await ctx.session.prompt({ sessionID, text, delivery: "queue" });
+        await ctx.session.synthetic({ sessionID, text, metadata: { source: "goal-cycle", goalID: goal.id } });
         // The goal may have been paused, stopped, cleared, or replaced while the prompt was in flight:
         // reload and never write the in-memory `goal` back over newer state.
         const current = await loadGoal(storage, sessionID);
@@ -565,10 +610,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         return;
       }
       case "session.execution.succeeded": {
-        const entry = ensureTracked(event.data.sessionID);
-        entry.busy = false;
-        entry.retryPending = false;
-        await handleExecutionSucceeded(event.data.sessionID);
+        handleExecutionSucceeded(event.data.sessionID);
         return;
       }
       case "session.execution.failed": {
@@ -1439,6 +1481,15 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     }
   };
   void consumeEvents();
+
+  const idleHook = await ctx.session.hook("experimental.idle", async (event) => {
+    try {
+      await handleSessionIdle(event.sessionID, event.background);
+    } catch {
+      // Auto-continuation must never crash the session's idle path.
+    }
+  });
+  track(idleHook);
 
   return async () => {
     controller.abort();

@@ -9,12 +9,16 @@ import { createElement, insert, setProp } from "@opentui/solid";
 import { createEffect, createSignal } from "solid-js";
 
 import { GoalCycleRpc, type GoalCycleRpcClient, type GoalCycleUpdatedEventData } from "./rpc.ts";
+import { isResumableGoal } from "./state.ts";
 import type { GoalCycleArchiveEntry, GoalCycleState } from "./types.ts";
 import {
+  buildGoalDetailView,
+  buildPromptStatusView,
   buildSidebarView,
   formatGoalCycleHistory,
   formatGoalCycleStatus,
   type GoalStatusColor,
+  type PromptStatusViewModel,
   type SidebarViewModel,
 } from "./view.ts";
 
@@ -235,6 +239,25 @@ function applyForeground(node: unknown, color: unknown): void {
   }
 }
 
+function promptStatusColor(context: TuiContext, color: GoalStatusColor, hovered: boolean): unknown {
+  const text = themeText(context);
+  if (hovered) return text.base;
+  const feedback = text.feedback ?? {};
+  switch (color) {
+    case "active":
+      return text.muted ?? text.base;
+    case "paused":
+    case "limited":
+      return feedback.warning?.base ?? text.base;
+    case "complete":
+      return feedback.success?.base ?? text.base;
+    case "unmet":
+      return feedback.error?.base ?? text.base;
+    case "cancelled":
+      return feedback.error?.muted ?? text.muted;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Sidebar rendering (OpenTUI Solid primitives, no JSX)
 // ---------------------------------------------------------------------------
@@ -244,6 +267,27 @@ export interface SidebarBindings {
   now: () => number;
   /** Called with the active sessionID whenever the slot's reactive session changes. */
   onSession?: (sessionID: string) => void;
+}
+
+/** Reactive session -> goal accessor: ensures controller state when the session changes. */
+function createSessionGoalAccessor(
+  controller: GoalCycleTuiController,
+  bindings: SidebarBindings,
+  getSessionID: () => string,
+): () => { sessionID: string; goal: GoalCycleState | null } {
+  let lastSessionID: string | undefined;
+  return () => {
+    const sessionID = getSessionID();
+    bindings.version();
+    if (sessionID !== lastSessionID) {
+      lastSessionID = sessionID;
+      if (sessionID) {
+        bindings.onSession?.(sessionID);
+        void controller.ensure(sessionID);
+      }
+    }
+    return { sessionID, goal: sessionID ? controller.snapshot(sessionID).goal : null };
+  };
 }
 
 /**
@@ -256,19 +300,23 @@ export function createSidebarModel(
   bindings: SidebarBindings,
   getSessionID: () => string,
 ): () => SidebarViewModel | null {
-  let lastSessionID: string | undefined;
+  const accessor = createSessionGoalAccessor(controller, bindings, getSessionID);
   return () => {
-    const sessionID = getSessionID();
-    bindings.version();
-    if (sessionID !== lastSessionID) {
-      lastSessionID = sessionID;
-      if (sessionID) {
-        bindings.onSession?.(sessionID);
-        void controller.ensure(sessionID);
-      }
-    }
-    const goal = sessionID ? controller.snapshot(sessionID).goal : null;
+    const { goal } = accessor();
     return buildSidebarView(goal, bindings.now());
+  };
+}
+
+/** Reactive prompt-footer status pill model, following the session returned by `getSessionID`. */
+export function createPromptStatusModel(
+  controller: GoalCycleTuiController,
+  bindings: SidebarBindings,
+  getSessionID: () => string,
+): () => PromptStatusViewModel | null {
+  const accessor = createSessionGoalAccessor(controller, bindings, getSessionID);
+  return () => {
+    const { goal } = accessor();
+    return buildPromptStatusView(goal, bindings.now());
   };
 }
 
@@ -335,6 +383,267 @@ export function renderSidebar(
 }
 
 // ---------------------------------------------------------------------------
+// Prompt-footer status pill + detail dialog
+// ---------------------------------------------------------------------------
+
+/** Build the reactive prompt-footer status pill content for the session returned by `getSessionID`. */
+export function renderPromptStatus(
+  context: TuiContext,
+  controller: GoalCycleTuiController,
+  bindings: SidebarBindings,
+  getSessionID: () => string,
+): unknown {
+  const [hovered, setHovered] = createSignal(false);
+  const box = createElement("box");
+  setProp(box, "flexShrink", 0);
+  setProp(box, "visible", false);
+  setProp(box, "onMouseOver", () => setHovered(true));
+  setProp(box, "onMouseOut", () => setHovered(false));
+  const text = createElement("text");
+  setProp(text, "content", "");
+  setProp(text, "wrapMode", "none");
+  insert(box, text);
+
+  const model = createPromptStatusModel(controller, bindings, getSessionID);
+  setProp(box, "onMouseUp", () => {
+    const sessionID = getSessionID();
+    if (!sessionID) return;
+    openGoalDialog(context, controller, bindings, sessionID);
+  });
+
+  createEffect(() => {
+    const view = model();
+    const isHovered = hovered();
+    setProp(box, "visible", view !== null);
+    if (!view) {
+      setProp(text, "content", "");
+      return;
+    }
+    setProp(text, "content", view.text);
+    applyForeground(text, promptStatusColor(context, view.color, isHovered));
+  });
+
+  return box;
+}
+
+/** Open the goal-cycle detail dialog with pause/resume/clear controls. */
+export function openGoalDialog(
+  context: TuiContext,
+  controller: GoalCycleTuiController,
+  bindings: SidebarBindings,
+  sessionID: string,
+): void {
+  const goal = controller.snapshot(sessionID).goal;
+  if (!goal) {
+    context.ui.toast.show({
+      title: "Goal Cycle",
+      message: "No goal cycle is set. Start one with /goal-cycle <objective>.",
+      variant: "info",
+      sessionID,
+    });
+    return;
+  }
+  context.ui.dialog.show(() => renderGoalDialog(context, controller, bindings, sessionID) as never);
+  const dialog = context.ui.dialog as unknown as { set?: (options: { size?: string; centered?: boolean }) => void };
+  dialog.set?.({ size: "medium", centered: true });
+}
+
+type GoalDialogAction = "pause" | "resume" | "clear";
+
+/** Build the detail dialog: objective, status/progress lines, and clickable/keyboard actions. */
+export function renderGoalDialog(
+  context: TuiContext,
+  controller: GoalCycleTuiController,
+  bindings: SidebarBindings,
+  sessionID: string,
+): unknown {
+  const root = createElement("box");
+  setProp(root, "flexDirection", "column");
+  setProp(root, "gap", 1);
+
+  const title = createElement("text");
+  setProp(title, "content", "");
+  setProp(title, "attributes", TextAttributes.BOLD);
+  const objective = createElement("text");
+  setProp(objective, "content", "");
+  const status = createElement("text");
+  setProp(status, "content", "");
+  setProp(status, "attributes", TextAttributes.BOLD);
+  insert(root, title);
+  insert(root, objective);
+  insert(root, status);
+
+  const detailNodes: unknown[] = [];
+  for (let index = 0; index < 7; index += 1) {
+    const node = createElement("text");
+    setProp(node, "content", "");
+    setProp(node, "visible", false);
+    insert(root, node);
+    detailNodes.push(node);
+  }
+
+  const actionRow = createElement("box");
+  setProp(actionRow, "flexDirection", "row");
+  setProp(actionRow, "gap", 2);
+  setProp(actionRow, "marginTop", 1);
+  insert(root, actionRow);
+
+  async function runAction(action: GoalDialogAction): Promise<void> {
+    if (action === "pause") {
+      const result = await controller.pause(sessionID);
+      if (!result.goal) {
+        context.ui.toast.show({
+          title: "Goal Cycle",
+          message: "No goal cycle to pause.",
+          variant: "info",
+          sessionID,
+        });
+        return;
+      }
+      context.ui.toast.show({
+        title: "Goal Cycle",
+        message: result.changed
+          ? `Paused (${result.goal.stopReason ?? "user_paused"}).`
+          : `Already ${result.goal.status}.`,
+        variant: result.changed ? "success" : "info",
+        sessionID,
+      });
+      return;
+    }
+    if (action === "resume") {
+      const result = await controller.resume(sessionID);
+      if (result.error) {
+        context.ui.toast.show({ title: "Goal Cycle", message: result.error, variant: "error", sessionID });
+        return;
+      }
+      if (!result.goal) {
+        context.ui.toast.show({
+          title: "Goal Cycle",
+          message: "No goal cycle to resume.",
+          variant: "info",
+          sessionID,
+        });
+        return;
+      }
+      context.ui.toast.show({
+        title: "Goal Cycle",
+        message: `Resumed (phase: ${result.goal.phase}).`,
+        variant: "success",
+        sessionID,
+      });
+      return;
+    }
+    const cleared = await controller.clear(sessionID);
+    context.ui.dialog.clear();
+    context.ui.toast.show({
+      title: "Goal Cycle",
+      message: cleared ? "Goal cycle archived and cleared." : "No goal cycle to clear.",
+      variant: cleared ? "success" : "info",
+      sessionID,
+    });
+  }
+
+  function addAction(label: string, action: GoalDialogAction): { box: unknown; text: unknown } {
+    const box = createElement("box");
+    setProp(box, "visible", false);
+    setProp(box, "onMouseUp", () => {
+      void runAction(action);
+    });
+    const text = createElement("text");
+    setProp(text, "content", label);
+    insert(box, text);
+    insert(actionRow, box);
+    return { box, text };
+  }
+
+  const pauseAction = addAction("[p] Pause", "pause");
+  const resumeAction = addAction("[r] Resume", "resume");
+  const clearAction = addAction("[x] Clear", "clear");
+  const closeHint = createElement("text");
+  setProp(closeHint, "content", "[esc] Close");
+  insert(actionRow, closeHint);
+
+  const goalState = () => controller.snapshot(sessionID).goal;
+
+  context.keymap.layer(() => ({
+    mode: "modal",
+    priority: 20,
+    commands: [
+      {
+        bind: "p",
+        title: "Pause goal cycle",
+        group: "Goal Cycle",
+        enabled: () => goalState()?.status === "active",
+        run: () => {
+          void runAction("pause");
+        },
+      },
+      {
+        bind: "r",
+        title: "Resume goal cycle",
+        group: "Goal Cycle",
+        enabled: () => {
+          const goal = goalState();
+          return goal !== null && goal.status !== "active" && isResumableGoal(goal);
+        },
+        run: () => {
+          void runAction("resume");
+        },
+      },
+      {
+        bind: "x",
+        title: "Clear goal cycle",
+        group: "Goal Cycle",
+        enabled: () => goalState() !== null,
+        run: () => {
+          void runAction("clear");
+        },
+      },
+    ],
+  }));
+
+  createEffect(() => {
+    bindings.version();
+    const goal = goalState();
+    const view = goal ? buildGoalDetailView(goal, bindings.now()) : null;
+    if (!view) {
+      setProp(title, "content", "");
+      setProp(objective, "content", "");
+      setProp(status, "content", "");
+      for (const node of detailNodes) {
+        setProp(node as never, "content", "");
+        setProp(node as never, "visible", false);
+      }
+      setProp(pauseAction.box as never, "visible", false);
+      setProp(resumeAction.box as never, "visible", false);
+      setProp(clearAction.box as never, "visible", false);
+      return;
+    }
+    setProp(title, "content", view.header);
+    applyForeground(title, statusColor(context, view.color));
+    setProp(objective, "content", view.objective);
+    applyForeground(objective, themeText(context).base);
+    setProp(status, "content", view.statusLine);
+    applyForeground(status, statusColor(context, view.color));
+    detailNodes.forEach((node, index) => {
+      const line = view.lines[index] ?? "";
+      setProp(node as never, "content", line);
+      setProp(node as never, "visible", index < view.lines.length);
+      applyForeground(node, themeText(context).muted);
+    });
+    setProp(pauseAction.box as never, "visible", view.canPause);
+    setProp(resumeAction.box as never, "visible", view.canResume);
+    setProp(clearAction.box as never, "visible", view.canClear);
+    applyForeground(pauseAction.text, themeText(context).base);
+    applyForeground(resumeAction.text, themeText(context).base);
+    applyForeground(clearAction.text, themeText(context).base);
+    applyForeground(closeHint, themeText(context).muted);
+  });
+
+  return root;
+}
+
+// ---------------------------------------------------------------------------
 // Plugin setup
 // ---------------------------------------------------------------------------
 
@@ -388,6 +697,13 @@ export function setup(context: TuiContext): () => void {
   }
 
   let lastSessionID: string | undefined;
+  const bindings: SidebarBindings = {
+    version,
+    now,
+    onSession: (sessionID) => {
+      lastSessionID = sessionID;
+    },
+  };
 
   function currentSessionID(): string | undefined {
     return resolveCurrentSessionID(context, lastSessionID);
@@ -512,20 +828,22 @@ export function setup(context: TuiContext): () => void {
     });
   }
 
-  const disposeSlot = context.ui.slot({
-    append: "sidebar.content",
-    render: (input) => {
-      // `input.sessionID` is a reactive prop: pass an accessor so the sidebar follows session switches.
-      const bindings: SidebarBindings = {
-        version,
-        now,
-        onSession: (sessionID) => {
-          lastSessionID = sessionID;
-        },
-      };
-      return renderSidebar(context, controller, bindings, () => input.sessionID) as never;
-    },
-  });
+  const disposeSlots: Array<() => void> = [
+    context.ui.slot({
+      append: "sidebar.content",
+      render: (input) => {
+        // `input.sessionID` is a reactive prop: pass an accessor so the sidebar follows session switches.
+        return renderSidebar(context, controller, bindings, () => input.sessionID) as never;
+      },
+    }),
+    context.ui.slot({
+      append: "prompt.footer.status",
+      render: (input) => {
+        // Same reactive session binding as the sidebar, rendered as the compact pill under the prompt.
+        return renderPromptStatus(context, controller, bindings, () => input.sessionID ?? "") as never;
+      },
+    }),
+  ];
 
   context.keymap.layer(() => ({
     mode: "global",
@@ -578,7 +896,7 @@ export function setup(context: TuiContext): () => void {
     clearInterval(ticker);
     offChange();
     controller.dispose();
-    disposeSlot();
+    for (const disposeSlot of disposeSlots) disposeSlot();
   };
 }
 
