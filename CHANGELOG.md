@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- Determine Desktop GUI closed state from `goal.status` instead of `goal.phase`, so
+  interrupted-cancelled goals (status `cancelled` with a retained phase such as `implementing`)
+  show closed progress (`cycle N`, no phase) like the TUI while keeping the stop reason and
+  Resume action.
 - Stop auto-continuation prompts from nudging the coordinator into another implement/fix/review
   cycle when the exit gate is already met; the continuation prompt now instructs calling
   `complete_goal_cycle` with `status: "complete"` and concrete `evidence` (verification results,

@@ -249,7 +249,9 @@ pill above the session input, modelled after the built-in `/goal` pill:
 
 - Active goal: `Goal · implementing · cycle 2` with accent tone.
 - Other states: `Goal paused`, `Goal limited`, `Goal met`, `Goal unmet`, or `Goal cancelled` with
-  matching warning/success/danger tones.
+  matching warning/success/danger tones. Closed state is determined from the goal status
+  (`complete`, `unmet`, `cancelled`), so an interrupted cancellation retains its stop reason but
+  shows closed progress (`cycle N` without a phase), matching the TUI.
 - Clicking the pill opens a popover with the objective, status/elapsed time, cycle and auto-turn
   progress, selected implementer/reviewer models, plan state, latest cycle, and stop reason /
   blocker / evidence, plus **Pause**, **Resume**, and **Clear**/**Dismiss** actions.

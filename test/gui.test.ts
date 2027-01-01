@@ -314,4 +314,123 @@ describe("Desktop GUI plugin", () => {
     gui.eventHandler({ data: { sessionID: SESSION, goal: null } });
     assert.equal(gui.pill.show({ sessionId: SESSION, directory: "/work" }), null);
   });
+
+  it("treats interrupted cancellation as closed based on status despite a retained phase", async () => {
+    const gui = loadGui();
+    await gui.flush();
+    assert.ok(gui.eventHandler);
+
+    gui.eventHandler({
+      data: {
+        sessionID: SESSION,
+        goal: baseGoal({
+          status: "cancelled",
+          phase: "implementing",
+          stopReason: "interrupted",
+          closedAt: Date.now(),
+        }),
+      },
+    });
+
+    const view = gui.pill.show({ sessionId: SESSION, directory: "/work" });
+    assert.deepEqual(view, {
+      label: "Goal cancelled",
+      icon: "stop",
+      tone: "warning",
+      title: "Ship the feature",
+    });
+
+    const nodes = flatten(gui.renderMenu());
+    const texts = nodes.filter((node) => node.kind === "text").map((node) => node.props.text as string);
+    const statusLine = texts.find((text) => text.startsWith("CANCELLED · "));
+    assert.ok(statusLine, "expected a CANCELLED status line");
+    assert.match(statusLine, /^CANCELLED · cycle 2 · /);
+    assert.equal(statusLine.includes("implementing"), false);
+    assert.ok(texts.some((text) => text === "Stop reason: interrupted"));
+    assert.ok(
+      nodes.some((node) => node.kind === "button" && node.props.text === "Resume"),
+      "expected Resume for interrupted cancellation",
+    );
+  });
+
+  it("omits phase progress for closed statuses and keeps it for open statuses", async () => {
+    const gui = loadGui();
+    await gui.flush();
+    assert.ok(gui.eventHandler);
+
+    const cases: Array<{ status: string; phase: string; label: string; badge: string; extra?: Record<string, unknown> }> = [
+      { status: "complete", phase: "complete", label: "Goal met", badge: "COMPLETE" },
+      { status: "unmet", phase: "unmet", label: "Goal unmet", badge: "UNMET", extra: { blocker: "Missing access" } },
+      { status: "cancelled", phase: "cancelled", label: "Goal cancelled", badge: "CANCELLED", extra: { stopReason: "user_stopped" } },
+    ];
+
+    for (const entry of cases) {
+      gui.eventHandler({
+        data: {
+          sessionID: SESSION,
+          goal: baseGoal({ status: entry.status, phase: entry.phase, ...entry.extra }),
+        },
+      });
+      const view = gui.pill.show({ sessionId: SESSION, directory: "/work" });
+      assert.equal(view?.label, entry.label);
+      const nodes = flatten(gui.renderMenu());
+      const texts = nodes.filter((node) => node.kind === "text").map((node) => node.props.text as string);
+      const statusLine = texts.find((text) => text.startsWith(`${entry.badge} · `));
+      assert.ok(statusLine, `expected status line for ${entry.status}`);
+      assert.match(statusLine, new RegExp(`^${entry.badge} · cycle 2 · `));
+      assert.equal(statusLine.includes(entry.phase), false);
+
+      const buttonTexts = nodes.filter((node) => node.kind === "button").map((node) => node.props.text as string);
+      assert.equal(buttonTexts.includes("Resume"), false, `expected no Resume button for ${entry.status}`);
+      assert.equal(buttonTexts.includes("Pause"), false, `expected no Pause button for ${entry.status}`);
+      assert.ok(
+        buttonTexts.includes(entry.status === "complete" ? "Dismiss" : "Clear"),
+        `expected ${entry.status === "complete" ? "Dismiss" : "Clear"} button for ${entry.status}`,
+      );
+    }
+
+    gui.eventHandler({
+      data: {
+        sessionID: SESSION,
+        goal: baseGoal({ status: "complete", phase: "implementing" }),
+      },
+    });
+    const closedWithRetainedPhase = flatten(gui.renderMenu())
+      .filter((node) => node.kind === "text")
+      .map((node) => node.props.text as string)
+      .find((text) => text.startsWith("COMPLETE · "));
+    assert.ok(closedWithRetainedPhase);
+    assert.match(closedWithRetainedPhase, /^COMPLETE · cycle 2 · /);
+    assert.equal(closedWithRetainedPhase.includes("implementing"), false);
+
+    gui.eventHandler({
+      data: {
+        sessionID: SESSION,
+        goal: baseGoal({ status: "cancelled", phase: "implementing", stopReason: "user_stopped" }),
+      },
+    });
+    const terminalCancelledNodes = flatten(gui.renderMenu());
+    const terminalCancelledButtons = terminalCancelledNodes
+      .filter((node) => node.kind === "button")
+      .map((node) => node.props.text as string);
+    assert.equal(terminalCancelledButtons.includes("Resume"), false);
+    assert.equal(terminalCancelledButtons.includes("Pause"), false);
+    assert.equal(terminalCancelledButtons.includes("Clear"), true);
+
+    for (const status of ["active", "paused", "budgetLimited", "usageLimited"]) {
+      gui.eventHandler({
+        data: {
+          sessionID: SESSION,
+          goal: baseGoal({ status, phase: "implementing", stopReason: status === "active" ? null : "limit_reached" }),
+        },
+      });
+      const view = gui.pill.show({ sessionId: SESSION, directory: "/work" });
+      assert.ok(view?.label.includes("implementing · cycle 2"), `expected phase progress for ${status}`);
+      const texts = flatten(gui.renderMenu())
+        .filter((node) => node.kind === "text")
+        .map((node) => node.props.text as string);
+      const statusLine = texts.find((text) => text.includes(" · implementing · cycle 2 · "));
+      assert.ok(statusLine, `expected status line with phase for ${status}`);
+    }
+  });
 });
