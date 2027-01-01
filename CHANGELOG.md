@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Stage `gui/plugin.toml` in the Release workflow's version-bump commit so the Desktop GUI manifest
+  version stays in sync with `package.json`, and assert manifest/package version parity in the GUI
+  tests.
+
 ## [1.0.2] - 2027-01-01
 
 ### Fixed

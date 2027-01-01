@@ -243,6 +243,11 @@ describe("Desktop GUI plugin", () => {
     assert.match(readFileSync(path.join(ROOT, "gui/init.js"), "utf8"), /AddComposerPill/);
 
     const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+    assert.match(
+      manifest,
+      new RegExp(`^version = "${pkg.version.replace(/\./g, "\\.")}"$`, "m"),
+      "gui/plugin.toml version must match package.json version",
+    );
     assert.equal(pkg.exports["./gui-experimental"], "./gui/plugin.toml");
     assert.equal(pkg.files.includes("gui"), true);
   });
