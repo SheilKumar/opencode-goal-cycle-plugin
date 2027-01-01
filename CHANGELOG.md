@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Document that the per-session keyed lock is scoped to one server plugin instance; multi-process
+  shared-storage writers remain last-writer-wins because `StorageDomain` has no conditional
+  write/transaction primitive (no unsafe storage-based pseudo-lock is added).
+
 ## [1.0.0] - 2027-01-01
 
 ### Breaking changes
