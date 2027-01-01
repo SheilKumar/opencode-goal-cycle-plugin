@@ -2452,6 +2452,32 @@ describe("concurrency serialization", () => {
     };
   }
 
+  /** Block the next `session/<sessionID>/goal` storage removal until the returned release is called. */
+  function gateNextGoalRemove(server: RunningServer, sessionID: string) {
+    const originalRemove = server.mock.storage.remove.bind(server.mock.storage);
+    let enteredResolve!: () => void;
+    let releaseResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    let gated = false;
+    server.mock.storage.remove = async (key) => {
+      if (!gated && key === `session/${sessionID}/goal`) {
+        gated = true;
+        enteredResolve();
+        await release;
+      }
+      return originalRemove(key);
+    };
+    return {
+      entered,
+      release: () => releaseResolve(),
+    };
+  }
+
   it("serializes concurrent mutations so no update is lost", async () => {
     const server = await boot();
     await startAndApprove(server);
@@ -2552,6 +2578,218 @@ describe("concurrency serialization", () => {
     assert.equal(archived.length, 1);
     assert.equal(archived[0]?.reason, "cleared");
     assert.equal(archived[0]?.goal.cycle, 1, "archive must contain the recorded cycle, not stale state");
+  });
+
+  it("read-only snapshots wait for an in-progress clear and never observe a torn goal/archive pair", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    const before = await server.currentGoal(SESSION);
+    assert.ok(before);
+    const beforeHistory = await server.callRpc("history", { sessionID: SESSION });
+    assert.equal(beforeHistory.current?.id, before.id);
+    assert.deepEqual(beforeHistory.archived, [], "pre-clear snapshot must contain only the current goal");
+    const barrier = gateNextGoalRemove(server, SESSION);
+
+    const clearPromise = server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
+    await barrier.entered;
+
+    // At this point clear has written the archive entry but has not removed the current goal yet.
+    let historySettled = false;
+    let getSettled = false;
+    let toolHistorySettled = false;
+    let toolGoalSettled = false;
+    let commandHistorySettled = false;
+    let commandStatusSettled = false;
+    const historyPromise = server.callRpc("history", { sessionID: SESSION }).then((result) => {
+      historySettled = true;
+      return result;
+    });
+    const getPromise = server.callRpc("get", { sessionID: SESSION }).then((result) => {
+      getSettled = true;
+      return result;
+    });
+    const toolHistoryPromise = server
+      .callTool("get_goal_cycle_history", {}, { sessionID: SESSION })
+      .then((result) => {
+        toolHistorySettled = true;
+        return result;
+      });
+    const toolGoalPromise = server.callTool("get_goal_cycle", {}, { sessionID: SESSION }).then((result) => {
+      toolGoalSettled = true;
+      return result;
+    });
+    const commandHistoryPromise = server
+      .callCommand("goal-cycle", { sessionID: SESSION, text: "history" })
+      .then(() => {
+        commandHistorySettled = true;
+      });
+    const commandStatusPromise = server
+      .callCommand("goal-cycle", { sessionID: SESSION, text: "status" })
+      .then(() => {
+        commandStatusSettled = true;
+      });
+
+    try {
+      await wait(30);
+      assert.equal(historySettled, false, "RPC history must wait for the in-progress clear");
+      assert.equal(getSettled, false, "RPC get must wait for the in-progress clear");
+      assert.equal(toolHistorySettled, false, "get_goal_cycle_history must wait for the in-progress clear");
+      assert.equal(toolGoalSettled, false, "get_goal_cycle must wait for the in-progress clear");
+      assert.equal(commandHistorySettled, false, "/goal-cycle history must wait for the in-progress clear");
+      assert.equal(commandStatusSettled, false, "/goal-cycle status must wait for the in-progress clear");
+    } finally {
+      barrier.release();
+    }
+    const [history, get, toolHistory, toolGoal] = await Promise.all([
+      historyPromise,
+      getPromise,
+      toolHistoryPromise,
+      toolGoalPromise,
+      commandHistoryPromise,
+      commandStatusPromise,
+      clearPromise,
+    ]);
+
+    assert.equal(history.current, null);
+    assert.equal(history.archived.length, 1);
+    assert.equal(history.archived[0]?.goal.id, before.id);
+    assert.ok(
+      !(history.current && history.archived.some((entry: { goal: { id: string } }) => entry.goal.id === history.current.id)),
+      "history must never contain the same goal as both current and archived",
+    );
+    assert.equal(get.goal, null);
+    assert.equal(toolHistory.metadata?.hasCurrent, false);
+    assert.equal(toolHistory.metadata?.archivedCount, 1);
+    assert.match(String(toolHistory.content), /Current: \(none\)/);
+    assert.match(String(toolHistory.content), /Archived \(1, newest first\)/);
+    assert.equal(toolGoal.metadata?.hasGoal, false);
+    const historyPrompt = server.mock.prompts.find((prompt) => /Goal cycle history/.test(prompt.text));
+    assert.ok(historyPrompt, "expected a /goal-cycle history reply");
+    assert.match(historyPrompt.text, /Current: \(none\)/);
+    assert.match(historyPrompt.text, /Archived \(1, newest first\)/);
+    const statusPrompt = server.mock.prompts.find((prompt) => /No goal cycle is recorded/.test(prompt.text));
+    assert.ok(statusPrompt, "expected a /goal-cycle status reply observing the cleared state");
+  });
+
+  it("read-only snapshots wait for an in-progress replace and never observe a duplicate goal pair", async () => {
+    const server = await boot();
+    await startGoal(server, "First goal");
+    const first = await server.currentGoal(SESSION);
+    assert.ok(first);
+    const beforeHistory = await server.callRpc("history", { sessionID: SESSION });
+    assert.equal(beforeHistory.current?.id, first.id);
+    assert.deepEqual(beforeHistory.archived, [], "pre-replace snapshot must contain only the current goal");
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    // replace archives the existing goal first, then writes the new goal (blocked here).
+    const replacePromise = server.callCommand("goal-cycle", { sessionID: SESSION, text: "replace Second goal" });
+    await barrier.entered;
+
+    let historySettled = false;
+    let commandPlanSettled = false;
+    const historyPromise = server.callRpc("history", { sessionID: SESSION }).then((result) => {
+      historySettled = true;
+      return result;
+    });
+    const commandPlanPromise = server
+      .callCommand("goal-cycle", { sessionID: SESSION, text: "plan" })
+      .then(() => {
+        commandPlanSettled = true;
+      });
+    try {
+      await wait(30);
+      assert.equal(historySettled, false, "history must wait for the in-progress replace");
+      assert.equal(commandPlanSettled, false, "/goal-cycle plan must wait for the in-progress replace");
+    } finally {
+      barrier.release();
+    }
+    const [history] = await Promise.all([historyPromise, commandPlanPromise, replacePromise]);
+
+    assert.equal(history.current?.objective, "Second goal");
+    assert.notEqual(history.current.id, first.id);
+    assert.equal(history.archived.length, 1);
+    assert.equal(history.archived[0]?.goal.id, first.id);
+    assert.ok(
+      !(history.current && history.archived.some((entry: { goal: { id: string } }) => entry.goal.id === history.current.id)),
+      "history must never contain the same goal as both current and archived",
+    );
+    const planPrompt = server.mock.prompts.find((prompt) => /Goal cycle plan: Second goal/.test(prompt.text));
+    assert.ok(planPrompt, "expected a /goal-cycle plan reply observing the replaced goal");
+  });
+
+  it("restricted-agent RPC resume waits for an in-progress clear and never returns the stale goal", async () => {
+    const server = await boot();
+    await server.emitEvent({ type: "session.agent.selected", data: { sessionID: SESSION, agent: "build" } });
+    await startAndApprove(server);
+    const before = await server.currentGoal(SESSION);
+    assert.ok(before);
+    const beforeHistory = await server.callRpc("history", { sessionID: SESSION });
+    assert.equal(beforeHistory.current?.id, before.id);
+    assert.deepEqual(beforeHistory.archived, []);
+    await server.emitEvent({ type: "session.agent.selected", data: { sessionID: SESSION, agent: "plan" } });
+
+    const barrier = gateNextGoalRemove(server, SESSION);
+    const clearPromise = server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
+    await barrier.entered;
+
+    let resumeSettled = false;
+    const resumePromise = server.callRpc("resume", { sessionID: SESSION }).then((result) => {
+      resumeSettled = true;
+      return result;
+    });
+    try {
+      await wait(30);
+      assert.equal(resumeSettled, false, "restricted-agent resume must wait for the in-progress clear");
+    } finally {
+      barrier.release();
+    }
+    const [denied] = await Promise.all([resumePromise, clearPromise]);
+
+    assert.equal(denied.goal, null);
+    assert.match(denied.error, /restricted "plan" agent/);
+  });
+
+  it("does not block read-only snapshots on another session while one session is locked", async () => {
+    const server = await boot();
+    const OTHER = "ses_other_read";
+    await startAndApprove(server, SESSION);
+    await startGoal(server, "Other session goal", OTHER);
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    const blocked = server.callTool(
+      "record_goal_cycle",
+      { summary: "Holding session A lock for reads", checksPassed: true },
+      { sessionID: SESSION },
+    );
+    await barrier.entered;
+    try {
+      const otherHistory = await withTimeout(
+        server.callRpc("history", { sessionID: OTHER }),
+        500,
+        "a history read on another session was blocked by the locked session",
+      );
+      assert.equal(otherHistory.current?.objective, "Other session goal");
+      assert.equal(otherHistory.current?.id.length > 0, true);
+      assert.deepEqual(otherHistory.archived, []);
+
+      const otherGet = await withTimeout(
+        server.callRpc("get", { sessionID: OTHER }),
+        500,
+        "a get read on another session was blocked by the locked session",
+      );
+      assert.equal(otherGet.goal?.objective, "Other session goal");
+
+      const otherToolHistory = await withTimeout(
+        server.callTool("get_goal_cycle_history", {}, { sessionID: OTHER }),
+        500,
+        "a tool history read on another session was blocked by the locked session",
+      );
+      assert.equal(otherToolHistory.metadata?.hasCurrent, true);
+    } finally {
+      barrier.release();
+      await blocked;
+    }
+    assert.equal((await server.currentGoal(SESSION))?.cycle, 1);
   });
 
   it("does not let a blocked event on one session delay events for another session", async () => {

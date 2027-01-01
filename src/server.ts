@@ -1083,7 +1083,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   }
 
   async function planFromCommand(invocation: CommandInvocation): Promise<void> {
-    const goal = await loadGoal(storage, invocation.sessionID);
+    const goal = await withSessionLock(invocation.sessionID, () => loadGoal(storage, invocation.sessionID));
     if (!goal) {
       await reply(
         invocation,
@@ -1158,7 +1158,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     const sessionID = invocation.sessionID;
     switch (parsed.kind) {
       case "status": {
-        const goal = await loadGoal(storage, sessionID);
+        const goal = await withSessionLock(sessionID, () => loadGoal(storage, sessionID));
         if (!goal) {
           await reply(
             invocation,
@@ -1173,7 +1173,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         return;
       }
       case "history": {
-        const { current, archived } = await loadSessionState(storage, sessionID);
+        const { current, archived } = await withSessionLock(sessionID, () => loadSessionState(storage, sessionID));
         await reply(
           invocation,
           `${formatGoalCycleHistory(current, archived, clock())}\n\nSummarize this goal-cycle history for the user concisely.`,
@@ -1244,7 +1244,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       input: NO_ARGS_SCHEMA,
       execute: async (_input, context) => {
         const sessionID = toolSession(context);
-        const goal = await loadGoal(storage, sessionID);
+        const goal = await withSessionLock(sessionID, () => loadGoal(storage, sessionID));
         return {
           content: formatGoalCycleStatus(goal, clock()),
           metadata: {
@@ -1266,7 +1266,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       input: NO_ARGS_SCHEMA,
       execute: async (_input, context) => {
         const sessionID = toolSession(context);
-        const { current, archived } = await loadSessionState(storage, sessionID);
+        const { current, archived } = await withSessionLock(sessionID, () => loadSessionState(storage, sessionID));
         return {
           content: formatGoalCycleHistory(current, archived, clock()),
           metadata: { sessionID, hasCurrent: current !== null, archivedCount: archived.length },
@@ -1840,11 +1840,12 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   rpcRegistration = await ctx.rpc.register(GoalCycleRpc, {
     get: async (input) => {
       const { sessionID } = input as { sessionID: string };
-      return { goal: await loadGoal(storage, sessionID) };
+      const goal = await withSessionLock(sessionID, () => loadGoal(storage, sessionID));
+      return { goal };
     },
     history: async (input) => {
       const { sessionID } = input as { sessionID: string };
-      const { current, archived } = await loadSessionState(storage, sessionID);
+      const { current, archived } = await withSessionLock(sessionID, () => loadSessionState(storage, sessionID));
       return { current, archived };
     },
     pause: async (input) => {
@@ -1866,7 +1867,8 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       // RPC callers do not carry an agent identity; enforce the same Plan-mode restriction as commands/tools.
       const agent = await resolveAgent(sessionID);
       if (isRestrictedAgent(agent)) {
-        return { goal: await loadGoal(storage, sessionID), error: restrictedAgentMessage(agent ?? "plan") };
+        const goal = await withSessionLock(sessionID, () => loadGoal(storage, sessionID));
+        return { goal, error: restrictedAgentMessage(agent ?? "plan") };
       }
       return withSessionLock(sessionID, async () => {
         try {
