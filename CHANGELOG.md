@@ -16,6 +16,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Make `update_goal_cycle_status` atomic for combined action+phase calls: the full combination is
   validated before mutating state, cancelling the continuation timer, or emitting the RPC `updated`
   event, so invalid calls (such as resume + `implementing` without an approved plan) have no effect.
+- Serialize per-session goal/archive read-modify-write mutations and their RPC `updated` publishes
+  with a keyed async lock so concurrent tool, command, RPC, event, and idle/continuation mutations
+  cannot lose updates; the lock releases on errors, does not block other sessions, and is not held
+  across external prompt/synthetic sends. Event handlers are dispatched concurrently across
+  sessions without blocking the stream reader while preserving per-session order, and idle
+  continuation re-checks busy/retry state under the lock before mutating or scheduling.
 
 ## [0.4.0] - 2027-01-01
 
