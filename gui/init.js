@@ -80,6 +80,10 @@ function phaseLabel(goal) {
   return goal.phase.replace(/_/g, " ");
 }
 
+function isClosedStatus(status) {
+  return status === "complete" || status === "unmet" || status === "cancelled";
+}
+
 function promptLabel(status) {
   switch (status) {
     case "paused":
@@ -100,8 +104,7 @@ function promptLabel(status) {
 
 function pillView(goal) {
   if (!goal) return null;
-  const closed = goal.phase === "complete" || goal.phase === "unmet" || goal.phase === "cancelled";
-  const progress = closed ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
+  const progress = isClosedStatus(goal.status) ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
   const base = promptLabel(goal.status);
   const status = goal.status;
   if (status === "complete") {
@@ -176,8 +179,7 @@ function statusText(goal) {
     cancelled: "CANCELLED",
   };
   const label = labels[goal.status] || goal.status.toUpperCase();
-  const closed = goal.phase === "complete" || goal.phase === "unmet" || goal.phase === "cancelled";
-  const progress = closed ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
+  const progress = isClosedStatus(goal.status) ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
   return `${label} · ${progress} · ${formatElapsed(elapsedMs(goal))}`;
 }
 
