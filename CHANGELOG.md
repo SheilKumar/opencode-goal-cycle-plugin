@@ -6,6 +6,52 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Remove unreachable `usage_limit` and `stuck` branches from `formatWrapUpPrompt` and derive
+  `WrapUpKind` from `ContinuationWrapUp`, so the wrap-up prompt kinds match every value passed at
+  runtime (`budget`, `no_progress`, `continuation_failed`); usage-limit and stuck-loop state
+  transitions are unchanged.
+
+### Fixed
+- Retry the TUI initial goal load on a subsequent `ensure`/`refresh` after a transient RPC failure
+  instead of permanently caching the failure; concurrent loads still share one request and a
+  successful load is not refetched.
+- Determine Desktop GUI closed state from `goal.status` instead of `goal.phase`, so
+  interrupted-cancelled goals (status `cancelled` with a retained phase such as `implementing`)
+  show closed progress (`cycle N`, no phase) like the TUI while keeping the stop reason and
+  Resume action.
+- Stop auto-continuation prompts from nudging the coordinator into another implement/fix/review
+  cycle when the exit gate is already met; the continuation prompt now instructs calling
+  `complete_goal_cycle` with `status: "complete"` and concrete `evidence` (verification results,
+  review outcome, acceptance-criteria coverage), while gate-unmet prompts keep the existing
+  phase-specific next-step and "keep cycling" guidance. When checks pass but the latest cycle
+  still lists open `blockers`, the continuation prompt defers completion and instructs resolving
+  and re-verifying them or closing as `unmet` with a `blocker`.
+- Reset plan approval when `set_goal_cycle` / `update_goal_cycle_status` moves a goal from an
+  implementation phase (`implementing`/`verifying`/`reviewing`) back to a pre-approval phase
+  (`selecting_models`/`planning`/`awaiting_approval`), retaining the draft `criteria`,
+  `verificationCommands`, and `summary` so re-entering implementation requires
+  `approve_goal_cycle_plan` again.
+- Archive open goals cleared with `clear_goal_cycle` / `/goal-cycle clear` as closed `cancelled` goals
+  (`closedAt` set, `stopReason: "cleared"`, `cleared` history event) instead of leaving an active
+  record in goal-cycle history; already-closed goals keep their final status, phase, stop reason,
+  `closedAt`, and history.
+- Reject enabling `skipReview` after implementation cycles have been recorded so unresolved review
+  findings cannot be bypassed at the exit gate.
+- Enforce restricted-agent checks consistently across goal-cycle tools: `set_goal_cycle` cannot
+  create goals or enter implementation phases, `approve_goal_cycle_plan` cannot approve, and
+  `update_goal_cycle_status` rejects implementation phase updates and safely treats missing agent
+  context as unrestricted instead of the literal string `"undefined"`.
+- Make `update_goal_cycle_status` atomic for combined action+phase calls: the full combination is
+  validated before mutating state, cancelling the continuation timer, or emitting the RPC `updated`
+  event, so invalid calls (such as resume + `implementing` without an approved plan) have no effect.
+- Serialize per-session goal/archive read-modify-write mutations and their RPC `updated` publishes
+  with a keyed async lock so concurrent tool, command, RPC, event, and idle/continuation mutations
+  cannot lose updates; the lock releases on errors, does not block other sessions, and is not held
+  across external prompt/synthetic sends. Event handlers are dispatched concurrently across
+  sessions without blocking the stream reader while preserving per-session order, and idle
+  continuation re-checks busy/retry state under the lock before mutating or scheduling.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

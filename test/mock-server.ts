@@ -391,9 +391,11 @@ export async function startServer(options: Record<string, unknown> = {}): Promis
   ): Promise<{ content?: unknown; metadata?: Record<string, unknown> }> => {
     const tool = mock.tools.get(name);
     if (!tool) throw new Error(`Tool not registered: ${name}`);
+    const hasAgent = Object.prototype.hasOwnProperty.call(callContext, "agent");
+    const agent = hasAgent ? callContext.agent : "build";
     return tool.execute(input, {
       sessionID: callContext.sessionID ?? "ses_server",
-      agent: callContext.agent ?? "build",
+      ...(agent !== undefined ? { agent } : {}),
       messageID: "msg_1",
       id: "call_1",
       signal: new AbortController().signal,

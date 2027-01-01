@@ -36,8 +36,10 @@ import {
   shouldHaveInstructions,
   transitionGoalStatus,
   validateObjective,
+  type ContinuationWrapUp,
   type StorageLike,
 } from "../src/state.ts";
+import { formatContinuationPrompt, formatWrapUpPrompt, type WrapUpKind } from "../src/prompts.ts";
 import {
   DEFAULT_GOAL_CYCLE_OPTIONS,
   GoalCycleError,
@@ -48,6 +50,27 @@ import {
 import { MemoryStorage } from "./helpers.ts";
 
 const SESSION = "ses_state_test";
+
+function legacyRawGoal(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "legacy-1",
+    sessionID: SESSION,
+    objective: "Legacy goal",
+    status: "active",
+    phase: "planning",
+    models: { implementers: ["m1"], reviewers: ["r1"], skipReview: false },
+    plan: {
+      approved: true,
+      approvedAt: 1_234,
+      criteria: ["Legacy criterion"],
+      verificationCommands: ["npm test"],
+      summary: "Legacy plan",
+    },
+    createdAt: 100,
+    updatedAt: 200,
+    ...overrides,
+  };
+}
 
 function options(overrides: Record<string, unknown> = {}): GoalCycleOptions {
   return parseGoalCycleOptions(overrides);
@@ -263,6 +286,85 @@ describe("persistence", () => {
     assert.equal(coerced.maxNoProgressTurns, 2);
   });
 
+  it("normalizes stale approval on legacy pre-approval records while retaining the draft plan", async () => {
+    for (const phase of ["selecting_models", "planning", "awaiting_approval"] as const) {
+      const storage = new MemoryStorage();
+      await storage.set(goalStorageKey(SESSION), legacyRawGoal({ phase }));
+      const goal = await loadGoal(storage, SESSION);
+      assert.ok(goal, phase);
+      assert.equal(goal.phase, phase);
+      assert.equal(goal.plan.approved, false, phase);
+      assert.equal(goal.plan.approvedAt, null, phase);
+      assert.deepEqual(goal.plan.criteria, ["Legacy criterion"], phase);
+      assert.deepEqual(goal.plan.verificationCommands, ["npm test"], phase);
+      assert.equal(goal.plan.summary, "Legacy plan", phase);
+      assert.equal(goal.history.at(-1)?.type, "plan_approval_reset", phase);
+      assert.equal(goal.history.at(-1)?.timestamp, 200, phase);
+
+      await assert.rejects(
+        setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 500 }),
+        (error: unknown) =>
+          error instanceof GoalCycleError &&
+          error.code === "invalid" &&
+          /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+        phase,
+      );
+    }
+  });
+
+  it("does not carry stale approval through selecting_models auto-advance to planning", async () => {
+    const storage = new MemoryStorage();
+    await storage.set(
+      goalStorageKey(SESSION),
+      legacyRawGoal({
+        phase: "selecting_models",
+        models: { implementers: [], reviewers: [], skipReview: false },
+      }),
+    );
+    const loaded = await loadGoal(storage, SESSION);
+    assert.equal(loaded?.plan.approved, false);
+    assert.equal(loaded?.plan.approvedAt, null);
+
+    const advanced = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { implementers: ["m1"], reviewers: ["r1"] },
+      now: 500,
+    });
+    assert.equal(advanced.phase, "planning");
+    assert.equal(advanced.plan.approved, false);
+    assert.equal(advanced.plan.approvedAt, null);
+    assert.deepEqual(advanced.plan.criteria, ["Legacy criterion"]);
+    assert.deepEqual(advanced.plan.verificationCommands, ["npm test"]);
+    assert.equal(advanced.plan.summary, "Legacy plan");
+    assert.equal(advanced.plan.approved, false);
+
+    await assert.rejects(
+      setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 600 }),
+      /Cannot move to phase "implementing" before the plan is approved/,
+    );
+  });
+
+  it("preserves approved plans on implementation and closed terminal phases when coercing legacy records", () => {
+    for (const phase of ["implementing", "verifying", "reviewing"] as const) {
+      const goal = coerceGoalState(legacyRawGoal({ phase }));
+      assert.ok(goal, phase);
+      assert.equal(goal.plan.approved, true, phase);
+      assert.equal(goal.plan.approvedAt, 1_234, phase);
+      assert.equal(goal.history.some((event) => event.type === "plan_approval_reset"), false, phase);
+    }
+    for (const [phase, status] of [
+      ["complete", "complete"],
+      ["unmet", "unmet"],
+      ["cancelled", "cancelled"],
+    ] as const) {
+      const goal = coerceGoalState(legacyRawGoal({ phase, status }));
+      assert.ok(goal, phase);
+      assert.equal(goal.plan.approved, true, phase);
+      assert.equal(goal.plan.approvedAt, 1_234, phase);
+      assert.equal(goal.history.some((event) => event.type === "plan_approval_reset"), false, phase);
+    }
+  });
+
   it("clearSessionStorage removes goal and archive", async () => {
     const storage = new MemoryStorage();
     await startGoalCycle(storage, { sessionID: SESSION, objective: "Goal", now: 1 });
@@ -346,6 +448,109 @@ describe("setGoalCycle / approveGoalPlan", () => {
     assert.equal(goal.history.at(-1)?.type, "plan_approved");
   });
 
+  it("moving from an implementation phase back to a pre-approval phase clears approval but keeps the draft plan", async () => {
+    const storage = new MemoryStorage();
+    const { goal: approved } = await createApprovedGoal(storage);
+    assert.equal(approved.phase, "implementing");
+    assert.equal(approved.plan.approved, true);
+
+    const reset = await setGoalCycle(storage, { sessionID: SESSION, phase: "planning", now: 5_000 });
+    assert.equal(reset.phase, "planning");
+    assert.equal(reset.status, "active");
+    assert.equal(reset.plan.approved, false);
+    assert.equal(reset.plan.approvedAt, null);
+    assert.deepEqual(reset.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.deepEqual(reset.plan.verificationCommands, ["npm test", "npm run typecheck"]);
+    assert.equal(reset.plan.summary, "Implement feature X in two files");
+    assert.equal(reset.updatedAt, 5_000);
+    assert.equal(reset.noProgressTurns, 0);
+    const event = reset.history.at(-1);
+    assert.equal(event?.type, "updated");
+    assert.match(event?.detail ?? "", /phase set to planning/);
+    assert.match(event?.detail ?? "", /plan approval reset/);
+
+    const persisted = await loadGoal(storage, SESSION);
+    assert.equal(persisted?.plan.approved, false);
+    assert.equal(persisted?.plan.approvedAt, null);
+    assert.deepEqual(persisted?.plan.criteria, ["All tests pass", "Typecheck passes"]);
+
+    // Re-entering implementation without re-approval is rejected and leaves the goal in planning.
+    await assert.rejects(
+      setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 5_100 }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+    );
+    assert.equal((await loadGoal(storage, SESSION))?.phase, "planning");
+
+    // Approving again succeeds and allows implementation again.
+    const reapproved = await approveGoalPlan(storage, {
+      sessionID: SESSION,
+      criteria: ["All tests pass", "Typecheck passes"],
+      verificationCommands: ["npm test", "npm run typecheck"],
+      summary: "Approved again",
+      now: 6_000,
+    });
+    assert.equal(reapproved.phase, "implementing");
+    assert.equal(reapproved.plan.approved, true);
+    assert.equal(reapproved.plan.approvedAt, 6_000);
+
+    const back = await setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 7_000 });
+    assert.equal(back.phase, "implementing");
+    assert.equal(back.plan.approved, true);
+    assert.equal(back.plan.approvedAt, 6_000);
+  });
+
+  it("clears approval for every implementation-to-pre-approval phase transition", async () => {
+    const sources = ["implementing", "verifying", "reviewing"] as const;
+    const targets = ["selecting_models", "planning", "awaiting_approval"] as const;
+    for (const source of sources) {
+      for (const target of targets) {
+        const storage = new MemoryStorage();
+        await createApprovedGoal(storage);
+        if (source !== "implementing") {
+          await setGoalCycle(storage, { sessionID: SESSION, phase: source, now: 2_500 });
+        }
+        const updated = await setGoalCycle(storage, { sessionID: SESSION, phase: target, now: 3_000 });
+        assert.equal(updated.phase, target, `${source} -> ${target}`);
+        assert.equal(updated.plan.approved, false, `${source} -> ${target}`);
+        assert.equal(updated.plan.approvedAt, null, `${source} -> ${target}`);
+        assert.deepEqual(updated.plan.criteria, ["All tests pass", "Typecheck passes"], `${source} -> ${target}`);
+        assert.deepEqual(
+          updated.plan.verificationCommands,
+          ["npm test", "npm run typecheck"],
+          `${source} -> ${target}`,
+        );
+        assert.equal(updated.plan.summary, "Implement feature X in two files", `${source} -> ${target}`);
+        assert.match(updated.history.at(-1)?.detail ?? "", /plan approval reset/, `${source} -> ${target}`);
+      }
+    }
+  });
+
+  it("keeps plan approval for implementation-to-implementation moves and no-op phase updates", async () => {
+    const storage = new MemoryStorage();
+    const { goal: approved } = await createApprovedGoal(storage);
+    assert.equal(approved.plan.approvedAt, 2_000);
+
+    const verifying = await setGoalCycle(storage, { sessionID: SESSION, phase: "verifying", now: 4_000 });
+    assert.equal(verifying.phase, "verifying");
+    assert.equal(verifying.plan.approved, true);
+    assert.equal(verifying.plan.approvedAt, 2_000);
+
+    const reviewing = await setGoalCycle(storage, { sessionID: SESSION, phase: "reviewing", now: 4_100 });
+    assert.equal(reviewing.phase, "reviewing");
+    assert.equal(reviewing.plan.approved, true);
+    assert.equal(reviewing.plan.approvedAt, 2_000);
+
+    const noop = await setGoalCycle(storage, { sessionID: SESSION, phase: "reviewing", now: 4_200 });
+    assert.equal(noop.phase, "reviewing");
+    assert.equal(noop.plan.approved, true);
+    assert.equal(noop.plan.approvedAt, 2_000);
+    assert.equal(noop.updatedAt, reviewing.updatedAt);
+    assert.deepEqual(noop.history, reviewing.history);
+  });
+
   it("rejects approval without criteria, without a goal, or while paused", async () => {
     const storage = new MemoryStorage();
     await assert.rejects(
@@ -364,6 +569,97 @@ describe("setGoalCycle / approveGoalPlan", () => {
     );
   });
 
+  it("rejects enabling skipReview after a cycle was recorded and leaves state unchanged", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Cycle one",
+      checksPassed: true,
+      materialIssues: 2,
+      now: 3_000,
+    });
+    const before = await loadGoal(storage, SESSION);
+    assert.ok(before);
+    assert.equal(before.models.skipReview, false);
+
+    await assert.rejects(
+      setGoalCycle(storage, {
+        sessionID: SESSION,
+        objective: "Changed objective",
+        models: { skipReview: true },
+        phase: "awaiting_approval",
+        now: 3_500,
+      }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /skipReview cannot be enabled after implementation cycles were recorded/.test(error.message),
+    );
+
+    const after = await loadGoal(storage, SESSION);
+    assert.deepEqual(after, before);
+    assert.equal(after?.models.skipReview, false);
+    assert.equal(after?.updatedAt, before.updatedAt);
+    assert.deepEqual(after?.history, before.history);
+  });
+
+  it("allows enabling skipReview before any cycle is recorded", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { skipReview: true },
+      now: 2_500,
+    });
+    assert.equal(updated.models.skipReview, true);
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, true);
+  });
+
+  it("allows disabling skipReview after cycles are recorded", async () => {
+    const storage = new MemoryStorage();
+    await startGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "Goal with review skipped",
+      models: { implementers: ["impl-a"], reviewers: ["rev-a"], skipReview: true },
+      phase: "planning",
+      now: 1_000,
+    });
+    await approveGoalPlan(storage, {
+      sessionID: SESSION,
+      criteria: ["All tests pass"],
+      verificationCommands: ["npm test"],
+      now: 2_000,
+    });
+    await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Cycle one",
+      checksPassed: true,
+      materialIssues: 1,
+      now: 3_000,
+    });
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { skipReview: false },
+      now: 3_500,
+    });
+    assert.equal(updated.models.skipReview, false);
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, false);
+  });
+
+  it("allows creating a goal with skipReview enabled", async () => {
+    const storage = new MemoryStorage();
+    const created = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "Skip review from creation",
+      models: { implementers: ["impl-a"], reviewers: ["rev-a"], skipReview: true },
+      now: 100,
+    });
+    assert.equal(created.models.skipReview, true);
+    assert.equal(created.phase, "planning");
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, true);
+  });
+
   it("editing the objective resets plan approval and returns the phase to planning", async () => {
     const storage = new MemoryStorage();
     await createApprovedGoal(storage);
@@ -374,6 +670,27 @@ describe("setGoalCycle / approveGoalPlan", () => {
     assert.equal(updated.phase, "planning");
     assert.equal(updated.cycle, 0);
     assert.equal(updated.history.at(-1)?.type, "updated");
+    assert.equal((updated.history.at(-1)?.detail.match(/plan approval reset/g) ?? []).length, 1);
+  });
+
+  it("does not duplicate plan approval reset when the objective changes and the phase moves to a pre-approval phase", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "New objective",
+      phase: "awaiting_approval",
+      now: 3_000,
+    });
+    assert.equal(updated.objective, "New objective");
+    assert.equal(updated.phase, "awaiting_approval");
+    assert.equal(updated.plan.approved, false);
+    assert.deepEqual(updated.plan.criteria, []);
+    const detail = updated.history.at(-1)?.detail ?? "";
+    assert.equal((detail.match(/plan approval reset/g) ?? []).length, 1);
+    assert.match(detail, /objective updated \(plan approval reset\)/);
+    assert.match(detail, /phase set to awaiting_approval/);
+    assert.doesNotMatch(detail, /phase set to planning/);
   });
 });
 
@@ -709,6 +1026,8 @@ describe("exit gate (completeGoalCycle)", () => {
 
     const issues = evaluateExitGate((await loadGoal(storage, SESSION))!, "evidence");
     assert.equal(issues.length, 1);
+    assert.match(issues[0] ?? "", /fix them and record a passing cycle before completing/);
+    assert.equal(/skip review/i.test(issues[0] ?? ""), false);
     assert.equal(formatExitGateFailure(issues).includes("1. Latest cycle"), true);
   });
 
@@ -920,7 +1239,7 @@ describe("archive, replace, history bounds", () => {
     );
   });
 
-  it("clear archives the goal and removes the active state", async () => {
+  it("clear archives an open goal as cancelled/closed and removes the active state", async () => {
     const storage = new MemoryStorage();
     await createApprovedGoal(storage);
     const result = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_000 });
@@ -929,9 +1248,95 @@ describe("archive, replace, history bounds", () => {
     const archive = await loadArchive(storage, SESSION);
     assert.equal(archive.length, 1);
     assert.equal(archive[0]?.reason, "cleared");
-    assert.equal(archive[0]?.goal.id, "goal-1");
+    assert.equal(archive[0]?.archivedAt, 9_000);
+    const archived = archive[0]!.goal;
+    assert.equal(archived.id, "goal-1");
+    assert.equal(archived.status, "cancelled");
+    assert.equal(archived.phase, "cancelled");
+    assert.equal(archived.stopReason, "cleared");
+    assert.equal(archived.closedAt, 9_000);
+    assert.equal(archived.updatedAt, 9_000);
+    assert.equal(archived.lastStatus, "active");
+    const clearedEvent = archived.history.at(-1);
+    assert.equal(clearedEvent?.type, "cleared");
+    assert.equal(clearedEvent?.detail, "Goal cycle cleared");
+    assert.equal(clearedEvent?.timestamp, 9_000);
     const second = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_500 });
     assert.deepEqual(second, { cleared: false, archived: false });
+  });
+
+  it("clear archives a paused open goal as cancelled/closed", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    await pauseGoalCycle(storage, { sessionID: SESSION, reason: "awaiting_user", now: 2_000 });
+    const result = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_000 });
+    assert.deepEqual(result, { cleared: true, archived: true });
+    const archived = (await loadArchive(storage, SESSION))[0]!.goal;
+    assert.equal(archived.status, "cancelled");
+    assert.equal(archived.phase, "cancelled");
+    assert.equal(archived.stopReason, "cleared");
+    assert.equal(archived.closedAt, 9_000);
+    assert.equal(archived.lastStatus, "paused");
+    assert.equal(archived.history.at(-1)?.type, "cleared");
+  });
+
+  it("clear preserves the final status and history of already-closed goals", async () => {
+    // Completed goal.
+    const completedStorage = new MemoryStorage();
+    await createApprovedGoal(completedStorage);
+    await recordGoalCycle(completedStorage, { sessionID: SESSION, summary: "done", checksPassed: true, now: 3_000 });
+    await completeGoalCycle(completedStorage, {
+      sessionID: SESSION,
+      status: "complete",
+      evidence: "all tests pass",
+      now: 4_000,
+    });
+    const completedBefore = (await loadGoal(completedStorage, SESSION))!;
+    await clearGoalCycle(completedStorage, { sessionID: SESSION, now: 9_000 });
+    const completedArchive = await loadArchive(completedStorage, SESSION);
+    assert.equal(completedArchive.length, 1);
+    assert.equal(completedArchive[0]?.reason, "cleared");
+    const completed = completedArchive[0]!.goal;
+    assert.equal(completed.status, "complete");
+    assert.equal(completed.phase, "complete");
+    assert.equal(completed.stopReason, null);
+    assert.equal(completed.closedAt, 4_000);
+    assert.deepEqual(completed.history, completedBefore.history);
+    assert.equal(completed.history.some((event) => event.type === "cleared"), false);
+
+    // Unmet goal.
+    const unmetStorage = new MemoryStorage();
+    await createApprovedGoal(unmetStorage);
+    await completeGoalCycle(unmetStorage, {
+      sessionID: SESSION,
+      status: "unmet",
+      blocker: "Missing credentials",
+      now: 5_000,
+    });
+    const unmetBefore = (await loadGoal(unmetStorage, SESSION))!;
+    await clearGoalCycle(unmetStorage, { sessionID: SESSION, now: 9_000 });
+    const unmet = (await loadArchive(unmetStorage, SESSION))[0]!.goal;
+    assert.equal(unmet.status, "unmet");
+    assert.equal(unmet.phase, "unmet");
+    assert.equal(unmet.stopReason, "unmet");
+    assert.equal(unmet.closedAt, 5_000);
+    assert.deepEqual(unmet.history, unmetBefore.history);
+    assert.equal(unmet.history.some((event) => event.type === "cleared"), false);
+
+    // User-interrupted cancellation keeps its phase, stopReason, closedAt, and history.
+    const interruptedStorage = new MemoryStorage();
+    await createApprovedGoal(interruptedStorage);
+    await stopGoalCycle(interruptedStorage, { sessionID: SESSION, reason: "interrupted", now: 6_000 });
+    const interruptedBefore = (await loadGoal(interruptedStorage, SESSION))!;
+    await clearGoalCycle(interruptedStorage, { sessionID: SESSION, now: 9_000 });
+    const interrupted = (await loadArchive(interruptedStorage, SESSION))[0]!.goal;
+    assert.equal(interrupted.status, "cancelled");
+    assert.equal(interrupted.phase, "implementing");
+    assert.equal(interrupted.stopReason, "interrupted");
+    assert.equal(interrupted.closedAt, 6_000);
+    assert.equal(isResumableGoal(interrupted), true);
+    assert.deepEqual(interrupted.history, interruptedBefore.history);
+    assert.equal(interrupted.history.some((event) => event.type === "cleared"), false);
   });
 
   it("bounds the archive to 25 entries and lifecycle history to 100 events", async () => {
@@ -1109,6 +1514,227 @@ describe("auto-continuation evaluation", () => {
     assert.equal(goal.autoTurns, 0);
     assert.equal(goal.lastContinuationAt, null);
     assert.equal(goal.history.at(-1)?.type, "plan_approved");
+  });
+});
+
+describe("formatContinuationPrompt", () => {
+  it("instructs complete_goal_cycle with evidence when the exit gate is met", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: gateMet } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Implemented feature X and fixed review findings",
+      checksPassed: true,
+      verificationSummary: "npm test and npm run typecheck passed",
+      materialIssues: 0,
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(gateMet), true);
+    const prompt = formatContinuationPrompt(gateMet);
+    assert.match(prompt, /The exit gate is met for goal goal-1/);
+    assert.match(prompt, /Phase: implementing \| Cycle 1 of unlimited/);
+    assert.match(prompt, /Objective: Ship feature X/);
+    assert.match(prompt, /Acceptance criteria:/);
+    assert.match(prompt, /All tests pass/);
+    assert.match(prompt, /Verification commands:/);
+    assert.match(prompt, /npm test/);
+    assert.match(prompt, /Latest cycle \(#1\): checksPassed=true, materialIssues=0/);
+    assert.match(prompt, /Implemented feature X and fixed review findings/);
+    assert.match(prompt, /npm test and npm run typecheck passed/);
+    assert.match(prompt, /Call `complete_goal_cycle` with `status: "complete"` and concrete `evidence`/);
+    assert.match(prompt, /verification results, review outcome, and acceptance-criteria coverage/);
+    assert.doesNotMatch(prompt, /Continue the active goal cycle/);
+    assert.doesNotMatch(prompt, /Implement or fix/i);
+    assert.doesNotMatch(prompt, /start Cycle 1/i);
+    assert.doesNotMatch(prompt, /Launch a fresh/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+    assert.doesNotMatch(prompt, /Next step: Implement/);
+    assert.doesNotMatch(prompt, /record_goal_cycle/);
+  });
+
+  it("treats a clean passing cycle as gate-met when review is skipped", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Done without reviewers",
+      checksPassed: true,
+      verificationSummary: "all checks passed",
+      materialIssues: 2,
+      now: 3_000,
+    });
+    const skipReviewGoal: GoalCycleState = {
+      ...recorded,
+      models: { ...recorded.models, skipReview: true },
+    };
+    assert.equal(isExitGateMet(skipReviewGoal), true);
+    const prompt = formatContinuationPrompt(skipReviewGoal);
+    assert.match(prompt, /The exit gate is met/);
+    assert.match(prompt, /Call `complete_goal_cycle` with `status: "complete"`/);
+    assert.doesNotMatch(prompt, /Implement or fix/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+    assert.doesNotMatch(prompt, /open blockers remain/i);
+  });
+
+  it("defers completion when checks pass but the latest cycle has open blockers", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Checks and review clean, waiting on production access",
+      checksPassed: true,
+      verificationSummary: "all checks passed",
+      materialIssues: 0,
+      blockers: ["awaiting external credential"],
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(recorded), true);
+    const prompt = formatContinuationPrompt(recorded);
+    assert.match(prompt, /The exit gate checks passed, but open blockers remain for goal goal-1/);
+    assert.match(prompt, /Latest cycle \(#1\): checksPassed=true, materialIssues=0/);
+    assert.match(prompt, /Open blockers: awaiting external credential/);
+    assert.match(prompt, /Resolve every open blocker and re-verify before completing/);
+    assert.match(prompt, /Resolve each open blocker listed above and re-verify/);
+    assert.match(prompt, /`complete_goal_cycle` with `status: "complete"` and concrete `evidence`/);
+    assert.match(prompt, /`complete_goal_cycle` with `status: "unmet"` and a `blocker`/);
+    assert.match(prompt, /Do not start another implement\/fix\/review cycle by default/);
+    assert.doesNotMatch(prompt, /exit gate is already met/i);
+    assert.doesNotMatch(prompt, /The exit gate is met/);
+    assert.doesNotMatch(prompt, /do not start another pass/i);
+    assert.doesNotMatch(prompt, /Next step: Implement/);
+    assert.doesNotMatch(prompt, /start Cycle 1/i);
+    assert.doesNotMatch(prompt, /Launch a fresh/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+  });
+
+  it("keeps gate-unmet next-step guidance when no cycle is recorded", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    assert.equal(isExitGateMet(goal), false);
+    const prompt = formatContinuationPrompt(goal);
+    assert.match(prompt, /\[goal-cycle\] Continue the active goal cycle/);
+    assert.match(prompt, /Latest cycle: none recorded yet — start Cycle 1 \(implement → verify → review\)\./);
+    assert.match(prompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(prompt, /keep cycling until the exit gate passes/);
+    assert.doesNotMatch(prompt, /The exit gate is met/);
+    assert.doesNotMatch(prompt, /exit gate is already met/i);
+  });
+
+  it("keeps gate-unmet next-step guidance when checks fail or material issues remain", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: failedChecks } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Tests still failing",
+      checksPassed: false,
+      verificationSummary: "1 failing test",
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(failedChecks), false);
+    const failedPrompt = formatContinuationPrompt(failedChecks);
+    assert.match(failedPrompt, /Latest cycle \(#1\): checksPassed=false/);
+    assert.match(failedPrompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(failedPrompt, /keep cycling until the exit gate passes/);
+    assert.match(failedPrompt, /Call `complete_goal_cycle` with `status: "complete"` and `evidence` only when the exit gate is met/);
+    assert.doesNotMatch(failedPrompt, /The exit gate is met/);
+    assert.doesNotMatch(failedPrompt, /exit gate is already met/i);
+
+    const { goal: materialIssues } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Fixed tests but review found an issue",
+      checksPassed: true,
+      verificationSummary: "all checks pass",
+      materialIssues: 1,
+      now: 4_000,
+    });
+    assert.equal(isExitGateMet(materialIssues), false);
+    const issuesPrompt = formatContinuationPrompt(materialIssues);
+    assert.match(issuesPrompt, /Latest cycle \(#2\): checksPassed=true, materialIssues=1/);
+    assert.match(issuesPrompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(issuesPrompt, /keep cycling until the exit gate passes/);
+    assert.doesNotMatch(issuesPrompt, /The exit gate is met/);
+    assert.doesNotMatch(issuesPrompt, /exit gate is already met/i);
+  });
+
+  it("preserves phase-specific gate-unmet next steps for verifying and reviewing", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Needs another pass",
+      checksPassed: false,
+      now: 3_000,
+    });
+    const verifyingPrompt = formatContinuationPrompt({ ...recorded, phase: "verifying" });
+    assert.match(verifyingPrompt, /Next step: Run every verification command from the approved plan/);
+    assert.match(verifyingPrompt, /keep cycling until the exit gate passes/);
+    const reviewingPrompt = formatContinuationPrompt({ ...recorded, phase: "reviewing" });
+    assert.match(reviewingPrompt, /Next step: Launch a fresh `reviewer` subagent session/);
+    assert.match(reviewingPrompt, /keep cycling until the exit gate passes/);
+    assert.equal(isExitGateMet({ ...goal, phase: "reviewing", cycle: 1, cycles: recorded.cycles }), false);
+  });
+});
+
+describe("formatWrapUpPrompt", () => {
+  type WrapUpKindMatchesRuntime =
+    WrapUpKind extends ContinuationWrapUp
+      ? ContinuationWrapUp extends WrapUpKind
+        ? true
+        : false
+      : false;
+  const wrapUpKindMatchesRuntime: WrapUpKindMatchesRuntime = true;
+
+  it("keeps WrapUpKind aligned with every runtime ContinuationWrapUp value", () => {
+    assert.equal(wrapUpKindMatchesRuntime, true);
+  });
+
+  it("formats the budget wrap-up guidance for budget-limited pauses", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, status: "budgetLimited", stopReason: "max_auto_turns" }, "budget");
+    assert.match(prompt, /\[goal-cycle\] The goal cycle for goal goal-1 was paused automatically/);
+    assert.match(prompt, /Reason: max_auto_turns \(implementing, cycle 0\)\./);
+    assert.match(prompt, /The goal-cycle budget is exhausted\. Do not start new cycles\./);
+    assert.match(prompt, /completed cycles, files changed, verification status, and remaining work/);
+    assert.match(prompt, /`\/goal-cycle resume` \(which resets the auto-turn and duration budgets\)/);
+    assert.match(prompt, /Do not call `complete_goal_cycle` unless the exit gate is actually satisfied\./);
+    assert.doesNotMatch(prompt, /Continuing automatically is not converging/);
+    assert.doesNotMatch(prompt, /could not deliver automatic continuation prompts/);
+  });
+
+  it("formats the no_progress wrap-up guidance", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, status: "paused", stopReason: "no_progress" }, "no_progress");
+    assert.match(prompt, /Reason: no_progress \(implementing, cycle 0\)\./);
+    assert.match(prompt, /Continuing automatically is not converging\. Do not start another cycle\./);
+    assert.match(prompt, /Explain the repeating blocker or failure, what was tried/);
+    assert.match(prompt, /`update_goal_cycle_status` \(action `resume`\) or `\/goal-cycle resume`/);
+    assert.doesNotMatch(prompt, /budget is exhausted/);
+    assert.doesNotMatch(prompt, /could not deliver automatic continuation prompts/);
+  });
+
+  it("formats the continuation_failed wrap-up guidance", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt(
+      { ...goal, status: "paused", stopReason: "continuation_failed" },
+      "continuation_failed",
+    );
+    assert.match(prompt, /Reason: continuation_failed \(implementing, cycle 0\)\./);
+    assert.match(prompt, /The plugin could not deliver automatic continuation prompts, so it stopped retrying\./);
+    assert.match(prompt, /Tell the user to continue manually with `\/goal-cycle resume`\./);
+    assert.doesNotMatch(prompt, /budget is exhausted/);
+    assert.doesNotMatch(prompt, /not converging/);
+  });
+
+  it("interpolates a custom command name and falls back to the kind when stopReason is unset", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, stopReason: null }, "no_progress", "goal");
+    assert.match(prompt, /Reason: no_progress/);
+    assert.match(prompt, /`\/goal resume`/);
+    assert.doesNotMatch(prompt, /\/goal-cycle/);
   });
 });
 

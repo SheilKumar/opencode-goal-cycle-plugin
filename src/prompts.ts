@@ -6,6 +6,7 @@
  * implement → verify → review → fix → final summary), updated so the
  * coordinator records every step through the plugin's structured tools.
  */
+import { isExitGateMet, type ContinuationWrapUp } from "./state.ts";
 import type { GoalCycleState } from "./types.ts";
 
 /** Key of the `ctx.session.instructions.entry` record kept in sync with goal state. */
@@ -247,8 +248,17 @@ function nextStepForPhase(goal: GoalCycleState): string {
 /** Prompt sent to the coordinator when the plugin auto-continues after a finished turn. */
 export function formatContinuationPrompt(goal: GoalCycleState): string {
   const latest = goal.cycles.at(-1);
+  const exitGateMet = isExitGateMet(goal);
+  const openBlockers = exitGateMet && (latest?.blockers.length ?? 0) > 0;
+  const pureGateMet = exitGateMet && !openBlockers;
   const lines: string[] = [];
-  lines.push(`[goal-cycle] Continue the active goal cycle (goal ${goal.id}).`);
+  lines.push(
+    openBlockers
+      ? `[goal-cycle] The exit gate checks passed, but open blockers remain for goal ${goal.id}.`
+      : pureGateMet
+        ? `[goal-cycle] The exit gate is met for goal ${goal.id}; complete the goal cycle.`
+        : `[goal-cycle] Continue the active goal cycle (goal ${goal.id}).`,
+  );
   lines.push("");
   const maxTurns = goal.maxAutoTurns === null ? "unlimited" : String(goal.maxAutoTurns);
   const maxCycles = goal.maxCycles === null ? "unlimited" : String(goal.maxCycles);
@@ -275,17 +285,55 @@ export function formatContinuationPrompt(goal: GoalCycleState): string {
     lines.push("Latest cycle: none recorded yet — start Cycle 1 (implement → verify → review).");
   }
   lines.push("");
-  lines.push(`Next step: ${nextStepForPhase(goal)}`);
-  lines.push("");
-  lines.push("Rules:");
-  lines.push("- Do not stop or wait for the user unless a decision, approval, or blocker requires them; keep cycling until the exit gate passes.");
-  lines.push("- After verifying and reconciling review, call `record_goal_cycle` with the cycle results.");
-  lines.push('- Call `complete_goal_cycle` with `status: "complete"` and `evidence` only when the exit gate is met, or `status: "unmet"` with a `blocker` if the goal cannot be met.');
-  lines.push("- If the plugin paused the goal or the user steered it, follow that direction instead of this prompt.");
+  if (openBlockers) {
+    lines.push(
+      "Next step: open blockers remain even though checks and review are otherwise clean. Resolve every open blocker " +
+        "and re-verify before completing; if the goal genuinely cannot be met, close it as unmet.",
+    );
+    lines.push("");
+    lines.push("Rules:");
+    lines.push(
+      "- Resolve each open blocker listed above and re-verify; then call `complete_goal_cycle` with " +
+        '`status: "complete"` and concrete `evidence` (verification results, review outcome, acceptance-criteria coverage).',
+    );
+    lines.push(
+      "- Do not start another implement/fix/review cycle by default while checks and review are otherwise passing.",
+    );
+    lines.push(
+      '- If the goal genuinely cannot be met, call `complete_goal_cycle` with `status: "unmet"` and a `blocker` instead of claiming success.',
+    );
+    lines.push("- If the plugin paused the goal or the user steered it, follow that direction instead of this prompt.");
+  } else if (pureGateMet) {
+    lines.push(
+      'Next step: the exit gate is already met. Call `complete_goal_cycle` with `status: "complete"` and concrete ' +
+        "`evidence` covering the verification results, review outcome, and acceptance-criteria coverage.",
+    );
+    lines.push("");
+    lines.push("Rules:");
+    lines.push(
+      "- The exit gate is already met: do not start another pass. Call `complete_goal_cycle` with " +
+        '`status: "complete"` and concrete `evidence` (verification results, review outcome, acceptance-criteria coverage).',
+    );
+    lines.push(
+      "- If a specific acceptance criterion is still unproven, explain why and follow the user's direction; otherwise complete now.",
+    );
+    lines.push(
+      '- If the goal genuinely cannot be met, call `complete_goal_cycle` with `status: "unmet"` and a `blocker` instead of claiming success.',
+    );
+    lines.push("- If the plugin paused the goal or the user steered it, follow that direction instead of this prompt.");
+  } else {
+    lines.push(`Next step: ${nextStepForPhase(goal)}`);
+    lines.push("");
+    lines.push("Rules:");
+    lines.push("- Do not stop or wait for the user unless a decision, approval, or blocker requires them; keep cycling until the exit gate passes.");
+    lines.push("- After verifying and reconciling review, call `record_goal_cycle` with the cycle results.");
+    lines.push('- Call `complete_goal_cycle` with `status: "complete"` and `evidence` only when the exit gate is met, or `status: "unmet"` with a `blocker` if the goal cannot be met.');
+    lines.push("- If the plugin paused the goal or the user steered it, follow that direction instead of this prompt.");
+  }
   return lines.join("\n");
 }
 
-export type WrapUpKind = "budget" | "stuck" | "no_progress" | "usage_limit" | "continuation_failed";
+export type WrapUpKind = ContinuationWrapUp;
 
 /** Prompt sent when the plugin stops auto-continuation because of a budget or guardrail. */
 export function formatWrapUpPrompt(goal: GoalCycleState, kind: WrapUpKind, commandName = "goal-cycle"): string {
@@ -301,19 +349,12 @@ export function formatWrapUpPrompt(goal: GoalCycleState, kind: WrapUpKind, comma
         "Do not call `complete_goal_cycle` unless the exit gate is actually satisfied.",
       );
       break;
-    case "usage_limit":
-      lines.push(
-        "The session hit a usage or rate limit, so automatic continuation stopped.",
-        `Tell the user briefly what was completed and what remains. They can resume the goal with \`${resumeCommand}\` once limits reset.`,
-      );
-      break;
     case "continuation_failed":
       lines.push(
         "The plugin could not deliver automatic continuation prompts, so it stopped retrying.",
         `Tell the user to continue manually with \`${resumeCommand}\`.`,
       );
       break;
-    case "stuck":
     case "no_progress":
     default:
       lines.push(

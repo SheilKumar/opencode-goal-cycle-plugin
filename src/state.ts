@@ -70,6 +70,9 @@ export function isTerminalPhase(phase: GoalCyclePhase): boolean {
   return phase === "complete" || phase === "unmet" || phase === "cancelled";
 }
 
+/** Phases before `approve_goal_cycle_plan` allows implementation; plan approval is invalid here. */
+const PRE_APPROVAL_PHASES: readonly GoalCyclePhase[] = ["selecting_models", "planning", "awaiting_approval"];
+
 /** Phases in which the plugin may automatically continue the coordinator loop. */
 export function isContinuablePhase(phase: GoalCyclePhase): boolean {
   return phase === "implementing" || phase === "verifying" || phase === "reviewing";
@@ -314,6 +317,18 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
   const nullableString = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
   const createdAt = numberOr(raw.createdAt, now);
+  const updatedAt = numberOr(raw.updatedAt, createdAt);
+  const staleApproval = plan.approved === true && PRE_APPROVAL_PHASES.includes(phase);
+  if (staleApproval) {
+    history.push({
+      type: "plan_approval_reset",
+      detail: `Cleared stale plan approval for pre-approval phase ${phase}; draft plan retained`,
+      timestamp: updatedAt,
+    });
+    if (history.length > MAX_HISTORY_EVENTS) {
+      history.splice(0, history.length - MAX_HISTORY_EVENTS);
+    }
+  }
   return {
     id: raw.id,
     sessionID: raw.sessionID,
@@ -326,8 +341,8 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
       skipReview: models.skipReview === true,
     },
     plan: {
-      approved: plan.approved === true,
-      approvedAt: nullableNumber(plan.approvedAt),
+      approved: plan.approved === true && !staleApproval,
+      approvedAt: staleApproval ? null : nullableNumber(plan.approvedAt),
       criteria: normalizeStringList(plan.criteria),
       verificationCommands: normalizeStringList(plan.verificationCommands),
       summary: nullableString(plan.summary),
@@ -348,7 +363,7 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
     blocker: nullableString(raw.blocker),
     stuckDetected: raw.stuckDetected === true,
     createdAt,
-    updatedAt: numberOr(raw.updatedAt, createdAt),
+    updatedAt,
     closedAt: nullableNumber(raw.closedAt),
     activeSince: numberOr(raw.activeSince, createdAt),
     lastContinuationAt: nullableNumber(raw.lastContinuationAt),
@@ -489,6 +504,21 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
     );
   }
 
+  if (
+    input.models &&
+    !goal.models.skipReview &&
+    input.models.skipReview !== undefined &&
+    Boolean(input.models.skipReview) &&
+    (goal.cycle > 0 || goal.cycles.length > 0)
+  ) {
+    throw new GoalCycleError(
+      "invalid",
+      "skipReview cannot be enabled after implementation cycles were recorded " +
+        `(cycle ${Math.max(goal.cycle, goal.cycles.length)}). Complete this goal with review enabled, ` +
+        "or start a new goal with skipReview set at creation.",
+    );
+  }
+
   const changes: string[] = [];
   let mutated = false;
   const limitsBefore = JSON.stringify([
@@ -533,8 +563,16 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
       );
     }
     if (goal.phase !== input.phase) {
+      const resetApproval =
+        IMPLEMENTATION_PHASES.includes(goal.phase) &&
+        PRE_APPROVAL_PHASES.includes(input.phase) &&
+        goal.plan.approved;
       goal.phase = input.phase;
       changes.push(`phase set to ${input.phase}`);
+      if (resetApproval) {
+        goal.plan = { ...goal.plan, approved: false, approvedAt: null };
+        changes.push("plan approval reset");
+      }
       mutated = true;
     }
   }
@@ -819,7 +857,7 @@ export function evaluateExitGate(goal: GoalCycleState, evidence: string | null |
     if (!goal.models.skipReview && latest.materialIssues > 0) {
       issues.push(
         `Latest cycle (cycle ${latest.cycle}) has ${latest.materialIssues} unresolved material review issue(s); ` +
-          "fix them (or let the user explicitly skip review) before completing.",
+          "fix them and record a passing cycle before completing.",
       );
     }
   }
@@ -1197,6 +1235,17 @@ export async function clearGoalCycle(storage: StorageLike, input: ClearGoalCycle
   const now = input.now ?? Date.now();
   const goal = await loadGoal(storage, input.sessionID);
   if (!goal) return { cleared: false, archived: false };
+  // Archive open goals as closed so history never shows an active record for a cleared cycle.
+  // Already-closed goals keep their final status, phase, stopReason, closedAt, and history.
+  if (!isClosedStatus(goal.status)) {
+    goal.phase = "cancelled";
+    transitionGoalStatus(goal, "cancelled", {
+      stopReason: "cleared",
+      type: "cleared",
+      detail: "Goal cycle cleared",
+      now,
+    });
+  }
   await archiveGoal(storage, input.sessionID, goal, "cleared", now);
   await storage.remove(goalStorageKey(input.sessionID));
   return { cleared: true, archived: true };

@@ -26,8 +26,9 @@ It ports the `/goal-cycle` workflow into durable plugin state with:
 - **Compaction-proof session instructions**: a compact state block is kept in sync via
   `ctx.session.instructions.entry` (key `goal-cycle`) while a goal is active, paused, or limited,
   and removed once the goal is closed or cleared.
-- **Plan-mode protection**: goal cycles are not started, resumed, or auto-continued from restricted
-  agents (`plan` by default) unless `allow_goal_execution_from_plan` is enabled.
+- **Plan-mode protection**: restricted agents (`plan` by default) cannot start, resume, approve a
+  plan, or enter implementation phases (`implementing`/`verifying`/`reviewing`), and goal cycles
+  are not auto-continued from them, unless `allow_goal_execution_from_plan` is enabled.
 - **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a compact prompt-footer status
   pill (click for a detail dialog with pause/resume/clear), a live sidebar status block, and
   command palette entries.
@@ -83,11 +84,11 @@ TUI.
 | `/goal-cycle replace <objective> [flags]` | Archive/cancel the current goal and start a new one. |
 | `/goal-cycle models [flags]` | Update the implementer/reviewer model selection without changing the objective or approved plan. |
 | `/goal-cycle plan` | Show the persisted draft or approved plan (summary, acceptance criteria, verification commands). |
-| `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). |
+| `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). Cleared open goals are archived as closed (`cancelled` / `phase: "cancelled"`, `stopReason: "cleared"`, `closedAt` set, with a `cleared` history event); already-closed goals keep their final status, phase, stop reason, `closedAt`, and history. |
 | `/goal-cycle pause` | Pause the goal immediately (`stopReason: "user_paused"`). |
 | `/goal-cycle resume` | Resume a paused, interrupted, or limited goal and send a continuation prompt. Refuses goals closed as `complete`, `unmet`, or stopped. |
 | `/goal-cycle stop` / `cancel` | Cancel the goal terminally (`status: "cancelled"`). |
-| `/goal-cycle clear` / `off` / `reset` / `none` | Archive the goal, clear active state, and remove the session instruction entry. |
+| `/goal-cycle clear` / `off` / `reset` / `none` | Close any open goal as `cancelled` with `stopReason: "cleared"` (already-closed goals keep their final status), archive it, clear active state, and remove the session instruction entry. |
 | `/goal-cycle help` | Show the command reference. |
 
 The first word of the argument text selects a subcommand. To start a goal whose first word is a
@@ -108,17 +109,27 @@ starts directly in phase `planning` and the coordinator skips model selection. M
 still collected through the `question` tool. Model flags may be repeated; quoted values and
 `--flag=value` syntax are supported.
 
+`skipReview` (or `--skip-review`) can only be enabled before any implementation cycle is recorded:
+once `cycle >= 1`, enabling it is rejected so unresolved review findings cannot be bypassed after
+the fact. Disabling `skipReview` is always allowed.
+
 ### Workflow stages
 
 1. **Select models** — if not supplied with flags/defaults; stored on the goal.
 2. **Plan (read-only, hard gate)** — the coordinator inspects the repo, presents a plan, saves it
    with `draft_goal_cycle_plan`, and waits in phase `awaiting_approval`. Users can request edits;
    the coordinator revises and calls `draft_goal_cycle_plan` again. Implementation cannot start
-   until the user explicitly approves and the coordinator calls `approve_goal_cycle_plan`.
+   until the user explicitly approves and the coordinator calls `approve_goal_cycle_plan`. Moving a
+   goal from an implementation phase (`implementing`/`verifying`/`reviewing`) back to a pre-approval
+   phase (`selecting_models`/`planning`/`awaiting_approval`) clears plan approval while retaining the
+   draft plan (`criteria`, `verificationCommands`, `summary`), so re-entering implementation requires
+   `approve_goal_cycle_plan` again.
 3. **Implement → verify → review → fix cycles** — the coordinator runs the implementer subagents
    with the selected implementer model(s), verifies integrated checks, runs fresh reviewer
    subagents with the selected reviewer model(s) unless review is skipped, reconciles findings,
-   and records each cycle with `record_goal_cycle`. Cycles repeat until the exit gate passes.
+   and records each cycle with `record_goal_cycle`. Cycles repeat until the exit gate passes; once
+   the recorded state already meets the exit gate, the coordinator closes the goal instead of
+   starting another cycle.
 4. **Close** — `complete_goal_cycle` with evidence (`status: "complete"`) or a blocker
    (`status: "unmet"`).
 
@@ -128,14 +139,14 @@ still collected through the `question` tool. Model flags may be repeated; quoted
 | --- | --- |
 | `get_goal_cycle` | Read the full goal state (status, phase, cycle, plan, models, implementer sessions, latest cycle). |
 | `get_goal_cycle_history` | Read the current goal and archived goal cycles. |
-| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Selecting complete model roles while in `selecting_models` advances to `planning`. |
+| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Moving the phase from an implementation phase back to a pre-approval phase clears plan approval while retaining draft `criteria`, `verificationCommands`, and `summary`, so re-entering implementation requires `approve_goal_cycle_plan` again. Selecting complete model roles while in `selecting_models` advances to `planning`. Restricted agents (`plan`) cannot create a goal or set implementation phases unless `allow_goal_execution_from_plan` is true. |
 | `draft_goal_cycle_plan` | Save or update the draft plan (`criteria`, `verificationCommands`, `summary`) and move to `awaiting_approval` without approving. Omitted fields keep their previous draft values. |
-| `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. |
+| `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. Refused from restricted agents (`plan`) unless `allow_goal_execution_from_plan` is true. |
 | `record_goal_cycle` | Record one cycle: `summary`, `checksPassed`, `verificationSummary`, `materialIssues`, `blockers`, `implementerSessions`, optional `cycle`. Triggers the stuck-loop pause when applicable. |
-| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming from a restricted agent (`plan`) is refused unless `allow_goal_execution_from_plan` is true. |
+| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Phase updates from an implementation phase back to a pre-approval phase clear plan approval while retaining the draft plan. Resuming and phase updates to `implementing`/`verifying`/`reviewing` from a restricted agent (`plan`) are refused unless `allow_goal_execution_from_plan` is true; pause and pre-approval phase changes remain allowed. The complete action+phase combination is validated before any state change, timer cancellation, or `updated` event, so invalid combinations (for example resume + `implementing` without an approved plan) are rejected atomically. |
 | `complete_goal_cycle` | Close the goal: `status: "complete"` with `evidence` (exit gate enforced) or `status: "unmet"` with a `blocker`. |
 | `stop_goal_cycle` | Cancel the goal terminally. |
-| `clear_goal_cycle` | Archive and clear the active goal. |
+| `clear_goal_cycle` | Archive and clear the active goal. Open goals are closed as `cancelled` (`stopReason: "cleared"`, `closedAt` and a `cleared` history event recorded) before archiving; already-closed goals are archived with their final status unchanged. |
 
 ### Agents
 
@@ -154,11 +165,17 @@ are never overwritten):
 1. The plan was approved with `approve_goal_cycle_plan`.
 2. At least one cycle has been recorded (`cycle >= 1`).
 3. The latest recorded cycle has `checksPassed === true`.
-4. Either `skipReview` is true or the latest cycle has `materialIssues === 0`.
+4. Either `skipReview` is true or the latest cycle has `materialIssues === 0`. `skipReview` can
+   only be enabled before any cycle is recorded, so it cannot be flipped on to bypass unresolved
+   review findings after the fact.
 5. A non-empty `evidence` string is provided.
 
 If any condition fails, the tool rejects with a numbered list of every unmet condition. `status:
 "unmet"` requires a non-empty `blocker`.
+
+Moving a goal from an implementation phase back to a pre-approval phase clears plan approval while
+keeping the draft plan fields, so the exit gate stays closed until `approve_goal_cycle_plan` is
+called again.
 
 ### Stuck-loop guardrail
 
@@ -181,6 +198,13 @@ response tells the coordinator to ask the user how to proceed.
   the plugin schedules a continuation after `min_continue_interval_seconds`. The continuation is
   delivered with `ctx.session.synthetic` (hidden from the timeline, never a queued user prompt).
   If a subagent is still running, the hook returns and runs again when that work finishes.
+- When the exit gate is already met (approved plan, recorded cycle, latest checks passing, and zero
+  unresolved material review issues unless review was skipped), the continuation prompt instructs
+  `complete_goal_cycle` with `status: "complete"` and concrete `evidence` (verification results,
+  review outcome, acceptance-criteria coverage) instead of prompting another implement/verify/review
+  cycle. If the latest cycle still lists open `blockers`, the prompt instead defers completion:
+  resolve and re-verify the blockers before completing, or close as `unmet` with a `blocker` if the
+  goal genuinely cannot be met.
 - Before scheduling it accounts for progress: a finished turn with no goal change since the last
   continuation increments `noProgressTurns`; reaching `max_no_progress_turns` pauses with
   `stopReason: "no_progress"` and a wrap-up message.
@@ -193,6 +217,12 @@ response tells the coordinator to ask the user how to proceed.
   and `inactivity` pause the goal; `superseded` leaves it active.
 - `session.retry.scheduled` and `session.execution.started` cancel pending continuation timers.
 - `session.deleted` clears timers and all storage keys for the session.
+- Per-session goal/archive mutations (tools, commands, RPC, events, idle/continuation) are
+  serialized by a keyed async lock around each load-modify-save and its `updated` publish, so
+  concurrent writers cannot lose updates. The lock releases on errors, does not block other
+  sessions, and is never held across external `ctx.session.prompt`/`synthetic` sends. Event
+  handlers are dispatched concurrently across sessions while preserving per-session event order,
+  and idle/continuation handlers re-check busy/retry state under the lock before mutating.
 
 ## TUI
 
@@ -211,6 +241,9 @@ The TUI plugin (`./tui`):
   reason / objective.
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
+- Loads each session's state lazily, deduplicating concurrent loads and reusing a successful initial
+  load; a transient RPC failure is not cached, so a subsequent `ensure`/`refresh` (for example
+  switching back to the session or opening **Goal Cycle: Status**) retries and recovers.
 
 ## Desktop GUI
 
@@ -219,7 +252,9 @@ pill above the session input, modelled after the built-in `/goal` pill:
 
 - Active goal: `Goal · implementing · cycle 2` with accent tone.
 - Other states: `Goal paused`, `Goal limited`, `Goal met`, `Goal unmet`, or `Goal cancelled` with
-  matching warning/success/danger tones.
+  matching warning/success/danger tones. Closed state is determined from the goal status
+  (`complete`, `unmet`, `cancelled`), so an interrupted cancellation retains its stop reason but
+  shows closed progress (`cycle N` without a phase), matching the TUI.
 - Clicking the pill opens a popover with the objective, status/elapsed time, cycle and auto-turn
   progress, selected implementer/reviewer models, plan state, latest cycle, and stop reason /
   blocker / evidence, plus **Pause**, **Resume**, and **Clear**/**Dismiss** actions.
@@ -259,7 +294,7 @@ All options are read from `ctx.options`:
 | `max_duration_seconds` | `null` | Optional wall-clock budget measured from the last resume (`null` for unlimited). |
 | `max_no_progress_turns` | `2` | Consecutive continuation turns without goal changes before pausing (`no_progress`). |
 | `max_prompt_failures` | `3` | Failed continuation prompt deliveries before pausing (`continuation_failed`). |
-| `restricted_agents` | `["plan"]` | Agents that may not start, resume, or auto-continue goals. |
+| `restricted_agents` | `["plan"]` | Agents that may not start, resume, approve a plan, enter implementation phases, or auto-continue goals. |
 | `allow_goal_execution_from_plan` | `false` | Allow goal execution from restricted agents. |
 | `register_command` | `true` | Register the `/goal-cycle` slash command. |
 | `command_name` | `"goal-cycle"` | Name of the main slash command. |
@@ -288,6 +323,7 @@ python3 -m py_compile .github/scripts/release.py
 - `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
   report formatting.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
+- `src/lock.ts` — dependency-free keyed async lock that serializes per-session mutations.
 - `src/validate.ts` — tool input coercion helpers.
 - `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
 - `src/tui.ts` — TUI plugin: RPC state controller, prompt-footer pill, detail dialog, sidebar slot,
