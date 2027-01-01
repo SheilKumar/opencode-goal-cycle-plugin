@@ -7,6 +7,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- Retry the TUI initial goal load on a subsequent `ensure`/`refresh` after a transient RPC failure
+  instead of permanently caching the failure; concurrent loads still share one request and a
+  successful load is not refetched.
 - Determine Desktop GUI closed state from `goal.status` instead of `goal.phase`, so
   interrupted-cancelled goals (status `cancelled` with a retained phase such as `implementing`)
   show closed progress (`cycle N`, no phase) like the TUI while keeping the stop reason and

@@ -111,16 +111,23 @@ export class GoalCycleTuiController {
   async refresh(sessionID: string): Promise<void> {
     const existing = this.pending.get(sessionID);
     if (existing) return existing;
-    const task = (async () => {
+    let task!: Promise<void>;
+    // Defer the RPC call to a microtask so `pending` is installed before it can throw synchronously.
+    task = Promise.resolve().then(async () => {
       try {
         const result = await this.rpc.get({ sessionID });
+        this.requested.add(sessionID);
         this.patch(sessionID, { goal: result?.goal ?? null, loaded: true, error: null });
       } catch (error) {
+        // Clear the attempted marker and pending entry before notifying listeners, so a
+        // re-entrant ensure() from onChange starts a fresh request instead of using a stale one.
+        this.requested.delete(sessionID);
+        if (this.pending.get(sessionID) === task) this.pending.delete(sessionID);
         this.patch(sessionID, { loaded: true, error: errorText(error) });
       } finally {
-        this.pending.delete(sessionID);
+        if (this.pending.get(sessionID) === task) this.pending.delete(sessionID);
       }
-    })();
+    });
     this.pending.set(sessionID, task);
     return task;
   }

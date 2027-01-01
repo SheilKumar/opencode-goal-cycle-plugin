@@ -241,6 +241,9 @@ The TUI plugin (`./tui`):
   reason / objective.
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
+- Loads each session's state lazily, deduplicating concurrent loads and reusing a successful initial
+  load; a transient RPC failure is not cached, so a subsequent `ensure`/`refresh` (for example
+  switching back to the session or opening **Goal Cycle: Status**) retries and recovers.
 
 ## Desktop GUI
 
