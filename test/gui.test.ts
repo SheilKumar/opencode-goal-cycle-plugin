@@ -114,7 +114,8 @@ function loadGui() {
     (name: string) => {
       if (name === "@opencode/plugin") return plugin;
       if (name === "@opencode/ui") return ui;
-      if (name === "./shared.cjs") return sharedRequire("./shared.cjs");
+      // Desktop GUI plugins are evaluated as a standalone script; enforce that
+      // init.js has no relative/local module requires.
       throw new Error(`unexpected require: ${name}`);
     },
     module,
@@ -232,6 +233,12 @@ describe("Desktop GUI plugin", () => {
     const manifest = readFileSync(path.join(ROOT, "gui/plugin.toml"), "utf8");
     assert.match(manifest, /^id = "goal-cycle"$/m);
     assert.match(manifest, /^contract = "1\.\d+"$/m);
+    const source = readFileSync(path.join(ROOT, "gui/init.js"), "utf8");
+    assert.doesNotMatch(
+      source,
+      /^(?!\s*\/\/).*require\(["']\.\//m,
+      "gui/init.js must be standalone (no relative requires)",
+    );
     assert.match(manifest, /capabilities = \["server-rpc"\]/);
     assert.match(readFileSync(path.join(ROOT, "gui/init.js"), "utf8"), /AddComposerPill/);
 
