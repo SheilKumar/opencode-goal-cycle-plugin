@@ -825,6 +825,197 @@ describe("Plan-mode restriction", () => {
     assert.match(String(result.content), /Goal resumed/);
     assert.equal((await server.currentGoal(SESSION))?.status, "active");
   });
+
+  it("set_goal_cycle refuses restricted agents starting a goal and entering implementation phases", async () => {
+    const server = await boot();
+    await assert.rejects(
+      server.callTool(
+        "set_goal_cycle",
+        { objective: "Goal from plan tool" },
+        { sessionID: SESSION, agent: "plan" },
+      ),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "restricted" &&
+        /restricted "plan" agent/.test(error.message),
+    );
+    assert.equal(await server.currentGoal(SESSION), null);
+
+    await assert.rejects(
+      server.callTool(
+        "set_goal_cycle",
+        { objective: "Goal from padded plan tool", phase: "planning" },
+        { sessionID: SESSION, agent: "  plan  " },
+      ),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "restricted" &&
+        /restricted "plan" agent/.test(error.message) &&
+        !error.message.includes('"  plan  "'),
+    );
+    assert.equal(await server.currentGoal(SESSION), null);
+
+    // Missing goal/objective still reports not_found rather than restricted.
+    await assert.rejects(
+      server.callTool("set_goal_cycle", {}, { sessionID: SESSION, agent: "plan" }),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "not_found",
+    );
+
+    // Planning-phase and model updates remain allowed for restricted agents.
+    await server.callTool("set_goal_cycle", { objective: "Goal", phase: "planning" }, { sessionID: SESSION });
+    await server.callTool(
+      "set_goal_cycle",
+      { implementers: ["anthropic/claude-sonnet-5-5"], phase: "awaiting_approval" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "awaiting_approval");
+    await server.callTool("approve_goal_cycle_plan", { criteria: ["done"] }, { sessionID: SESSION });
+
+    for (const phase of ["implementing", "verifying", "reviewing"] as const) {
+      await assert.rejects(
+        server.callTool("set_goal_cycle", { phase }, { sessionID: SESSION, agent: "plan" }),
+        (error: unknown) => error instanceof GoalCycleError && error.code === "restricted",
+      );
+      assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+    }
+  });
+
+  it("approve_goal_cycle_plan refuses restricted agents and leaves the plan unapproved", async () => {
+    const server = await boot();
+    await server.callTool("set_goal_cycle", { objective: "Goal", phase: "planning" }, { sessionID: SESSION });
+    await server.callTool("set_goal_cycle", { phase: "awaiting_approval" }, { sessionID: SESSION });
+    await assert.rejects(
+      server.callTool(
+        "approve_goal_cycle_plan",
+        { criteria: ["done"], verificationCommands: ["npm test"] },
+        { sessionID: SESSION, agent: "plan" },
+      ),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "restricted" &&
+        /restricted "plan" agent/.test(error.message),
+    );
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.plan.approved, false);
+    assert.equal(goal?.phase, "awaiting_approval");
+    assert.deepEqual(goal?.plan.criteria, []);
+  });
+
+  it("update_goal_cycle_status refuses restricted agents entering implementation phases", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    for (const phase of ["implementing", "verifying", "reviewing"] as const) {
+      await assert.rejects(
+        server.callTool("update_goal_cycle_status", { phase }, { sessionID: SESSION, agent: "plan" }),
+        (error: unknown) => error instanceof GoalCycleError && error.code === "restricted",
+      );
+      assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+    }
+
+    // Pre-approval phase changes remain allowed for restricted agents.
+    const fresh = await boot();
+    await fresh.callTool("set_goal_cycle", { objective: "Goal", phase: "planning" }, { sessionID: SESSION });
+    const updated = await fresh.callTool(
+      "update_goal_cycle_status",
+      { phase: "awaiting_approval" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    assert.match(String(updated.content), /Phase set to awaiting_approval/);
+    assert.equal((await fresh.currentGoal(SESSION))?.phase, "awaiting_approval");
+  });
+
+  it("treats missing tool agent context as unrestricted and never as the literal string undefined", async () => {
+    const server = await boot({ restricted_agents: ["plan", "undefined"] });
+    await startAndApprove(server);
+    await server.callTool(
+      "update_goal_cycle_status",
+      { action: "pause" },
+      { sessionID: SESSION, agent: undefined },
+    );
+    assert.equal((await server.currentGoal(SESSION))?.status, "paused");
+    const resumed = await server.callTool(
+      "update_goal_cycle_status",
+      { action: "resume" },
+      { sessionID: SESSION, agent: undefined },
+    );
+    assert.match(String(resumed.content), /Goal resumed/);
+    assert.equal((await server.currentGoal(SESSION))?.status, "active");
+    await server.callTool(
+      "update_goal_cycle_status",
+      { phase: "reviewing" },
+      { sessionID: SESSION, agent: undefined },
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "reviewing");
+
+    const fresh = await boot({ restricted_agents: ["plan", "undefined"] });
+    const created = await fresh.callTool(
+      "set_goal_cycle",
+      { objective: "Goal without agent", phase: "planning" },
+      { sessionID: SESSION, agent: undefined },
+    );
+    assert.match(String(created.content), /Goal cycle state updated/);
+    assert.equal((await fresh.currentGoal(SESSION))?.phase, "planning");
+  });
+
+  it("treats empty and whitespace-only tool agent context as unrestricted", async () => {
+    for (const agent of ["", "   "]) {
+      const server = await boot({ restricted_agents: ["plan", "undefined"] });
+      const created = await server.callTool(
+        "set_goal_cycle",
+        { objective: "Goal with blank agent", phase: "planning" },
+        { sessionID: SESSION, agent },
+      );
+      assert.match(String(created.content), /Goal cycle state updated/);
+      await server.callTool("approve_goal_cycle_plan", { criteria: ["done"] }, { sessionID: SESSION, agent });
+      assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+      await server.callTool("update_goal_cycle_status", { phase: "reviewing" }, { sessionID: SESSION, agent });
+      assert.equal((await server.currentGoal(SESSION))?.phase, "reviewing");
+      await server.callTool("update_goal_cycle_status", { action: "pause" }, { sessionID: SESSION, agent });
+      const resumed = await server.callTool(
+        "update_goal_cycle_status",
+        { action: "resume" },
+        { sessionID: SESSION, agent },
+      );
+      assert.match(String(resumed.content), /Goal resumed/);
+      assert.equal((await server.currentGoal(SESSION))?.status, "active");
+    }
+  });
+
+  it("allows previously blocked restricted-agent tool paths when allow_goal_execution_from_plan is true", async () => {
+    const server = await boot({ allow_goal_execution_from_plan: true });
+    await server.callTool(
+      "set_goal_cycle",
+      { objective: "Goal from plan tool", phase: "planning" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    await server.callTool(
+      "approve_goal_cycle_plan",
+      { criteria: ["done"] },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+    assert.equal((await server.currentGoal(SESSION))?.plan.approved, true);
+
+    await server.callTool(
+      "update_goal_cycle_status",
+      { phase: "verifying" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "verifying");
+
+    await server.callTool(
+      "update_goal_cycle_status",
+      { action: "pause" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    const resumed = await server.callTool(
+      "update_goal_cycle_status",
+      { action: "resume" },
+      { sessionID: SESSION, agent: "plan" },
+    );
+    assert.match(String(resumed.content), /Goal resumed/);
+    assert.equal((await server.currentGoal(SESSION))?.status, "active");
+  });
 });
 
 // ---------------------------------------------------------------------------

@@ -26,8 +26,9 @@ It ports the `/goal-cycle` workflow into durable plugin state with:
 - **Compaction-proof session instructions**: a compact state block is kept in sync via
   `ctx.session.instructions.entry` (key `goal-cycle`) while a goal is active, paused, or limited,
   and removed once the goal is closed or cleared.
-- **Plan-mode protection**: goal cycles are not started, resumed, or auto-continued from restricted
-  agents (`plan` by default) unless `allow_goal_execution_from_plan` is enabled.
+- **Plan-mode protection**: restricted agents (`plan` by default) cannot start, resume, approve a
+  plan, or enter implementation phases (`implementing`/`verifying`/`reviewing`), and goal cycles
+  are not auto-continued from them, unless `allow_goal_execution_from_plan` is enabled.
 - **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a compact prompt-footer status
   pill (click for a detail dialog with pause/resume/clear), a live sidebar status block, and
   command palette entries.
@@ -132,11 +133,11 @@ the fact. Disabling `skipReview` is always allowed.
 | --- | --- |
 | `get_goal_cycle` | Read the full goal state (status, phase, cycle, plan, models, implementer sessions, latest cycle). |
 | `get_goal_cycle_history` | Read the current goal and archived goal cycles. |
-| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Selecting complete model roles while in `selecting_models` advances to `planning`. |
+| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Selecting complete model roles while in `selecting_models` advances to `planning`. Restricted agents (`plan`) cannot create a goal or set implementation phases unless `allow_goal_execution_from_plan` is true. |
 | `draft_goal_cycle_plan` | Save or update the draft plan (`criteria`, `verificationCommands`, `summary`) and move to `awaiting_approval` without approving. Omitted fields keep their previous draft values. |
-| `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. |
+| `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. Refused from restricted agents (`plan`) unless `allow_goal_execution_from_plan` is true. |
 | `record_goal_cycle` | Record one cycle: `summary`, `checksPassed`, `verificationSummary`, `materialIssues`, `blockers`, `implementerSessions`, optional `cycle`. Triggers the stuck-loop pause when applicable. |
-| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming from a restricted agent (`plan`) is refused unless `allow_goal_execution_from_plan` is true. |
+| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming and phase updates to `implementing`/`verifying`/`reviewing` from a restricted agent (`plan`) are refused unless `allow_goal_execution_from_plan` is true; pause and pre-approval phase changes remain allowed. |
 | `complete_goal_cycle` | Close the goal: `status: "complete"` with `evidence` (exit gate enforced) or `status: "unmet"` with a `blocker`. |
 | `stop_goal_cycle` | Cancel the goal terminally. |
 | `clear_goal_cycle` | Archive and clear the active goal. |
@@ -265,7 +266,7 @@ All options are read from `ctx.options`:
 | `max_duration_seconds` | `null` | Optional wall-clock budget measured from the last resume (`null` for unlimited). |
 | `max_no_progress_turns` | `2` | Consecutive continuation turns without goal changes before pausing (`no_progress`). |
 | `max_prompt_failures` | `3` | Failed continuation prompt deliveries before pausing (`continuation_failed`). |
-| `restricted_agents` | `["plan"]` | Agents that may not start, resume, or auto-continue goals. |
+| `restricted_agents` | `["plan"]` | Agents that may not start, resume, approve a plan, enter implementation phases, or auto-continue goals. |
 | `allow_goal_execution_from_plan` | `false` | Allow goal execution from restricted agents. |
 | `register_command` | `true` | Register the `/goal-cycle` slash command. |
 | `command_name` | `"goal-cycle"` | Name of the main slash command. |
