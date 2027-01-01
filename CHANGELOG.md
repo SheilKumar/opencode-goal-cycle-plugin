@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Reject enabling `skipReview` after implementation cycles have been recorded so unresolved review
+  findings cannot be bypassed at the exit gate.
+
 ## [0.4.0] - 2027-01-01
 
 ### Added

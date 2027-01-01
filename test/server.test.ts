@@ -381,6 +381,27 @@ describe("/goal-cycle command", () => {
     assert.match(reply, /inspect the code read-only/);
   });
 
+  it("models --skip-review rejects after a cycle was recorded and leaves the goal unchanged", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      { summary: "Cycle one", checksPassed: true, materialIssues: 2 },
+      { sessionID: SESSION },
+    );
+    const before = await server.currentGoal(SESSION);
+    assert.ok(before);
+    assert.equal(before.models.skipReview, false);
+    server.mock.prompts.length = 0;
+
+    await server.callCommand("goal-cycle", { sessionID: SESSION, text: "models --skip-review" });
+
+    assert.match(lastPrompt(server).text, /skipReview cannot be enabled after implementation cycles were recorded/);
+    const after = await server.currentGoal(SESSION);
+    assert.deepEqual(after, before);
+    assert.equal(after?.models.skipReview, false);
+  });
+
   it("plan subcommand shows the draft/approved plan", async () => {
     const server = await boot();
     await startGoal(server, "Draft goal for plan command");
@@ -864,6 +885,29 @@ describe("goal-cycle tools", () => {
       server.callTool("set_goal_cycle", { implementers: "not-an-array" }, { sessionID: SESSION }),
       /"implementers" must be an array of strings/,
     );
+  });
+
+  it("set_goal_cycle rejects enabling skipReview after a recorded cycle", async () => {
+    const server = await boot();
+    await startGoal(server, "Ship feature X");
+    await server.callTool("set_goal_cycle", { phase: "planning" }, { sessionID: SESSION });
+    await server.callTool("set_goal_cycle", { phase: "awaiting_approval" }, { sessionID: SESSION });
+    await approvePlan(server);
+    await server.callTool(
+      "record_goal_cycle",
+      { summary: "Cycle one", checksPassed: true, materialIssues: 1 },
+      { sessionID: SESSION },
+    );
+    const before = await server.currentGoal(SESSION);
+    assert.ok(before);
+
+    await assert.rejects(
+      server.callTool("set_goal_cycle", { skipReview: true }, { sessionID: SESSION }),
+      /skipReview cannot be enabled after implementation cycles were recorded/,
+    );
+    const after = await server.currentGoal(SESSION);
+    assert.deepEqual(after, before);
+    assert.equal(after?.models.skipReview, false);
   });
 
   it("draft_goal_cycle_plan saves/edits a draft without approving, and approve approves it", async () => {

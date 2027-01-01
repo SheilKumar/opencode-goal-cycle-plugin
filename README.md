@@ -108,6 +108,10 @@ starts directly in phase `planning` and the coordinator skips model selection. M
 still collected through the `question` tool. Model flags may be repeated; quoted values and
 `--flag=value` syntax are supported.
 
+`skipReview` (or `--skip-review`) can only be enabled before any implementation cycle is recorded:
+once `cycle >= 1`, enabling it is rejected so unresolved review findings cannot be bypassed after
+the fact. Disabling `skipReview` is always allowed.
+
 ### Workflow stages
 
 1. **Select models** — if not supplied with flags/defaults; stored on the goal.
@@ -154,7 +158,9 @@ are never overwritten):
 1. The plan was approved with `approve_goal_cycle_plan`.
 2. At least one cycle has been recorded (`cycle >= 1`).
 3. The latest recorded cycle has `checksPassed === true`.
-4. Either `skipReview` is true or the latest cycle has `materialIssues === 0`.
+4. Either `skipReview` is true or the latest cycle has `materialIssues === 0`. `skipReview` can
+   only be enabled before any cycle is recorded, so it cannot be flipped on to bypass unresolved
+   review findings after the fact.
 5. A non-empty `evidence` string is provided.
 
 If any condition fails, the tool rejects with a numbered list of every unmet condition. `status:

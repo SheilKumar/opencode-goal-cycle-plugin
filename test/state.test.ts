@@ -364,6 +364,97 @@ describe("setGoalCycle / approveGoalPlan", () => {
     );
   });
 
+  it("rejects enabling skipReview after a cycle was recorded and leaves state unchanged", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Cycle one",
+      checksPassed: true,
+      materialIssues: 2,
+      now: 3_000,
+    });
+    const before = await loadGoal(storage, SESSION);
+    assert.ok(before);
+    assert.equal(before.models.skipReview, false);
+
+    await assert.rejects(
+      setGoalCycle(storage, {
+        sessionID: SESSION,
+        objective: "Changed objective",
+        models: { skipReview: true },
+        phase: "awaiting_approval",
+        now: 3_500,
+      }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /skipReview cannot be enabled after implementation cycles were recorded/.test(error.message),
+    );
+
+    const after = await loadGoal(storage, SESSION);
+    assert.deepEqual(after, before);
+    assert.equal(after?.models.skipReview, false);
+    assert.equal(after?.updatedAt, before.updatedAt);
+    assert.deepEqual(after?.history, before.history);
+  });
+
+  it("allows enabling skipReview before any cycle is recorded", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { skipReview: true },
+      now: 2_500,
+    });
+    assert.equal(updated.models.skipReview, true);
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, true);
+  });
+
+  it("allows disabling skipReview after cycles are recorded", async () => {
+    const storage = new MemoryStorage();
+    await startGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "Goal with review skipped",
+      models: { implementers: ["impl-a"], reviewers: ["rev-a"], skipReview: true },
+      phase: "planning",
+      now: 1_000,
+    });
+    await approveGoalPlan(storage, {
+      sessionID: SESSION,
+      criteria: ["All tests pass"],
+      verificationCommands: ["npm test"],
+      now: 2_000,
+    });
+    await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Cycle one",
+      checksPassed: true,
+      materialIssues: 1,
+      now: 3_000,
+    });
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { skipReview: false },
+      now: 3_500,
+    });
+    assert.equal(updated.models.skipReview, false);
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, false);
+  });
+
+  it("allows creating a goal with skipReview enabled", async () => {
+    const storage = new MemoryStorage();
+    const created = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "Skip review from creation",
+      models: { implementers: ["impl-a"], reviewers: ["rev-a"], skipReview: true },
+      now: 100,
+    });
+    assert.equal(created.models.skipReview, true);
+    assert.equal(created.phase, "planning");
+    assert.equal((await loadGoal(storage, SESSION))?.models.skipReview, true);
+  });
+
   it("editing the objective resets plan approval and returns the phase to planning", async () => {
     const storage = new MemoryStorage();
     await createApprovedGoal(storage);
@@ -709,6 +800,8 @@ describe("exit gate (completeGoalCycle)", () => {
 
     const issues = evaluateExitGate((await loadGoal(storage, SESSION))!, "evidence");
     assert.equal(issues.length, 1);
+    assert.match(issues[0] ?? "", /fix them and record a passing cycle before completing/);
+    assert.equal(/skip review/i.test(issues[0] ?? ""), false);
     assert.equal(formatExitGateFailure(issues).includes("1. Latest cycle"), true);
   });
 
