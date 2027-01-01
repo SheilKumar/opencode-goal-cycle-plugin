@@ -43,10 +43,12 @@
       "types": "./dist/rpc.d.ts",
       "import": "./dist/rpc.js"
     },
+    "./gui-experimental": "./gui/plugin.toml",
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
+    "gui",
     "README.md",
     "LICENSE"
   ],
