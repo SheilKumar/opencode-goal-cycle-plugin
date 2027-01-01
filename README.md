@@ -82,7 +82,6 @@ TUI.
 | `/goal-cycle stop` / `cancel` | Cancel the goal terminally (`status: "cancelled"`). |
 | `/goal-cycle clear` / `off` / `reset` / `none` | Archive the goal, clear active state, and remove the session instruction entry. |
 | `/goal-cycle help` | Show the command reference. |
-| `/pause_goal_cycle`, `/resume_goal_cycle` | Standalone pause/resume commands. |
 
 The first word of the argument text selects a subcommand. To start a goal whose first word is a
 subcommand name (for example `resume the migration`), use `/goal-cycle replace resume the migration`.
@@ -199,7 +198,7 @@ All options are read from `ctx.options`:
 | `max_prompt_failures` | `3` | Failed continuation prompt deliveries before pausing (`continuation_failed`). |
 | `restricted_agents` | `["plan"]` | Agents that may not start, resume, or auto-continue goals. |
 | `allow_goal_execution_from_plan` | `false` | Allow goal execution from restricted agents. |
-| `register_command` | `true` | Register `/goal-cycle`, `/pause_goal_cycle`, and `/resume_goal_cycle`. |
+| `register_command` | `true` | Register the `/goal-cycle` slash command. |
 | `command_name` | `"goal-cycle"` | Name of the main slash command. |
 | `default_implementers` | `[]` | Default implementer models for new goals. |
 | `default_reviewers` | `[]` | Default reviewer models for new goals. |

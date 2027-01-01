@@ -620,7 +620,6 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       `- /${name} replace <objective> — archive/cancel the current goal and start a new one`,
       `- /${name} history — show the current and archived goal cycles`,
       `- /${name} pause | resume | stop | clear`,
-      "Standalone commands: /pause_goal_cycle, /resume_goal_cycle",
     ].join("\n");
   }
 
@@ -1416,16 +1415,6 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
           "Goal-driven implement/verify/review loop with a durable exit gate: status, history, pause, resume, stop, " +
           "clear, edit <objective>, replace <objective>, or <objective> to start a new goal cycle",
         execute: (invocation) => handleGoalCycleCommand(invocation),
-      });
-      editor.add({
-        name: "pause_goal_cycle",
-        description: "Pause the active goal cycle for this session",
-        execute: (invocation) => pauseFromCommand(invocation, "user_paused"),
-      });
-      editor.add({
-        name: "resume_goal_cycle",
-        description: "Resume the paused or interrupted goal cycle for this session",
-        execute: (invocation) => resumeFromCommand(invocation),
       });
     });
     track(commandRegistration);

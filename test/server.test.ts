@@ -172,9 +172,9 @@ describe("plugin registration", () => {
     );
   });
 
-  it("registers the goal-cycle command family, tools, and RPC", async () => {
+  it("registers the goal-cycle command, tools, and RPC", async () => {
     const server = await boot();
-    assert.deepEqual([...server.mock.commands.keys()].sort(), ["goal-cycle", "pause_goal_cycle", "resume_goal_cycle"]);
+    assert.deepEqual([...server.mock.commands.keys()], ["goal-cycle"]);
     assert.deepEqual(
       [...server.mock.tools.keys()].sort(),
       [
@@ -366,18 +366,6 @@ describe("/goal-cycle command", () => {
     server.mock.prompts.length = 0;
     await server.callCommand("goal-cycle", { sessionID: SESSION, text: "pause" });
     assert.match(lastPrompt(server).text, /already paused/);
-  });
-
-  it("standalone pause_goal_cycle and resume_goal_cycle commands work", async () => {
-    const server = await boot();
-    await startAndApprove(server);
-    await server.callCommand("pause_goal_cycle", { sessionID: SESSION, text: "" });
-    assert.equal((await server.currentGoal(SESSION))?.status, "paused");
-    server.mock.prompts.length = 0;
-    await server.callCommand("resume_goal_cycle", { sessionID: SESSION, text: "" });
-    const goal = await server.currentGoal(SESSION);
-    assert.equal(goal?.status, "active");
-    assert.match(lastPrompt(server).text, /Continue the active goal cycle/);
   });
 
   it("resume reopens paused and user-interrupted goals and refuses closed ones", async () => {
