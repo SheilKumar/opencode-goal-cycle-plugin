@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Make the Desktop GUI plugin self-contained by embedding the pure formatting helpers in
+  `gui/init.js` instead of requiring `./shared.cjs`; the Desktop GUI loader evaluates `init.js` as a
+  standalone script and could not resolve the relative module (`module not found: "./shared.cjs"`).
+  `gui/shared.cjs` remains the source used by `src/state.ts`/`src/view.ts`, and parity tests keep
+  the embedded copies aligned.
+- Keep `gui/plugin.toml`'s version in sync with package releases; `release.py prepare` now updates
+  the manifest version alongside `package.json`, `package-lock.json`, and `CHANGELOG.md`.
+
 ## [1.0.1] - 2027-01-01
 
 ### Changed

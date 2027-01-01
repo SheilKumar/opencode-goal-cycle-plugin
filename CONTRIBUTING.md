@@ -57,9 +57,9 @@ dispatched manually from `main`):
 1. It computes the next SemVer version from commits since the last tag (`feat:` bumps minor,
    breaking changes bump major, everything else bumps patch). If `package.json` was already bumped
    manually to an untagged version, it releases that version instead.
-2. When an automatic bump is needed, it updates `package.json`, `package-lock.json`, and
-   `CHANGELOG.md`, commits the release metadata (`chore(release): vX.Y.Z`) to `main`, and verifies
-   that commit (typecheck, build, test, pack).
+2. When an automatic bump is needed, it updates `package.json`, `package-lock.json`,
+   `gui/plugin.toml`, and `CHANGELOG.md`, commits the release metadata (`chore(release): vX.Y.Z`)
+   to `main`, and verifies that commit (typecheck, build, test, pack).
 3. It packs the npm tarball with a SHA256 checksum, creates the `vX.Y.Z` tag, and publishes a GitHub
    release with generated notes. Versions with a `0.` major are published as prereleases.
 4. It publishes the package to npm using Trusted Publishing (OIDC) with provenance. If the npm
