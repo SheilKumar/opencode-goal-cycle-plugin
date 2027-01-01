@@ -252,7 +252,7 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           npm --version
-          npm publish "dist/opencode-goal-cycle-plugin-${VERSION}.tgz" --provenance --access public
+          npm publish "./dist/opencode-goal-cycle-plugin-${VERSION}.tgz" --provenance --access public
 
   back-merge:
     name: Merge main back into develop
