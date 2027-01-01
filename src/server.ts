@@ -378,7 +378,12 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sessions with a continuation currently in flight (guards against duplicate continuations). */
   const continuing = new Set<string>();
-  /** Serializes per-session goal/archive read-modify-write mutations and their `publish`. */
+  /**
+   * Serializes per-session goal/archive read-modify-write mutations and their `publish` within
+   * this server plugin instance. Multi-process/shared-storage coordination is unsupported because
+   * `ctx.storage` has no conditional write or transaction primitive, so separate processes do not
+   * coordinate and remain last-writer-wins (see README, "Concurrency scope").
+   */
   const sessionLock = new KeyedLock();
   const registrations: Disposable[] = [];
   let rpcRegistration: RpcRegistration<typeof GoalCycleRpc> | null = null;

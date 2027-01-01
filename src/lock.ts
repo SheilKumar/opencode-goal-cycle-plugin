@@ -1,6 +1,16 @@
 /**
  * Minimal dependency-free keyed async mutex.
  *
+ * The lock is in-memory and scoped to a single server plugin instance/process:
+ * separate `KeyedLock` instances (for example, across server processes sharing
+ * the same storage) do not coordinate. Cross-process coordination is not
+ * attempted because `ctx.storage`/`StorageDomain` exposes only `get`, `set`,
+ * `remove`, and `scan` — there is no conditional write, compare-and-swap, or
+ * transaction primitive on which to build a safe distributed lock, and a
+ * storage-based pseudo-lock would be unsafe. Multi-process shared-storage
+ * writers remain last-writer-wins and unsupported; run a single server process
+ * per storage scope (see README, "Concurrency scope").
+ *
  * Operations sharing a key run strictly one at a time in call order; an error
  * rejects only its caller (the lock is still released for the next queued
  * operation). Operations on different keys are independent. Keys are removed
