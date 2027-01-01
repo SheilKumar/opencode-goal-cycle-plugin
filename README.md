@@ -200,6 +200,12 @@ response tells the coordinator to ask the user how to proceed.
   and `inactivity` pause the goal; `superseded` leaves it active.
 - `session.retry.scheduled` and `session.execution.started` cancel pending continuation timers.
 - `session.deleted` clears timers and all storage keys for the session.
+- Per-session goal/archive mutations (tools, commands, RPC, events, idle/continuation) are
+  serialized by a keyed async lock around each load-modify-save and its `updated` publish, so
+  concurrent writers cannot lose updates. The lock releases on errors, does not block other
+  sessions, and is never held across external `ctx.session.prompt`/`synthetic` sends. Event
+  handlers are dispatched concurrently across sessions while preserving per-session event order,
+  and idle/continuation handlers re-check busy/retry state under the lock before mutating.
 
 ## TUI
 
@@ -295,6 +301,7 @@ python3 -m py_compile .github/scripts/release.py
 - `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
   report formatting.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
+- `src/lock.ts` — dependency-free keyed async lock that serializes per-session mutations.
 - `src/validate.ts` — tool input coercion helpers.
 - `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
 - `src/tui.ts` — TUI plugin: RPC state controller, prompt-footer pill, detail dialog, sidebar slot,

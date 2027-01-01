@@ -84,6 +84,16 @@ function gateSessionSynthetics(server: RunningServer): PromptGate {
   return gate;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Command parsing
 // ---------------------------------------------------------------------------
@@ -2019,6 +2029,38 @@ describe("event loop and auto-continuation", () => {
     }
   });
 
+  it("re-checks busy state under the lock so idle does not mutate or schedule after an execution starts", async () => {
+    const server = await boot({ min_continue_interval_seconds: 0 });
+    // Create the goal through tools so no agent is cached and the idle hook performs a session lookup.
+    await server.callTool("set_goal_cycle", { objective: "Goal", phase: "planning" }, { sessionID: SESSION });
+    await server.callTool("approve_goal_cycle_plan", { criteria: ["done"] }, { sessionID: SESSION });
+    server.mock.prompts.length = 0;
+    server.mock.synthetics.length = 0;
+
+    let goalWrites = 0;
+    const originalSet = server.mock.storage.set.bind(server.mock.storage);
+    server.mock.storage.set = async (key, value) => {
+      if (key === `session/${SESSION}/goal`) goalWrites += 1;
+      return originalSet(key, value);
+    };
+
+    // An execution starts while resolveAgent is in flight; idle must observe busy under its lock.
+    server.mock.mockSession.get = (input) => {
+      server.mock.bus.emit({ type: "session.execution.started", data: { sessionID: input.sessionID } });
+      return new Promise((resolve) => {
+        setTimeout(() => resolve({ id: input.sessionID, agent: "build" }), 10);
+      });
+    };
+
+    await server.emitIdle(SESSION);
+    await wait(60);
+    assert.equal(goalWrites, 0, "idle must not persist progress after an execution starts");
+    assert.equal(server.mock.synthetics.length, 0, "idle must not send a continuation into a busy session");
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.autoTurns, 0);
+    assert.equal(goal?.noProgressTurns, 0);
+  });
+
   it("does not start a second continuation while one is already in flight", async () => {
     const server = await boot();
     await startAndApprove(server);
@@ -2132,6 +2174,218 @@ describe("event loop and auto-continuation", () => {
     assert.match(lastPrompt(edited).text, /objective is unchanged/);
     assert.equal(edited.mock.synthetics.length, 0, "the cancelled timer must not send a continuation");
     assert.equal((await edited.currentGoal(SESSION))?.autoTurns, 0);
+  });
+});
+
+describe("concurrency serialization", () => {
+  /** Block the first `session/<sessionID>/goal` storage write until the returned release is called. */
+  function gateNextGoalSet(server: RunningServer, sessionID: string) {
+    const originalSet = server.mock.storage.set.bind(server.mock.storage);
+    let enteredResolve!: () => void;
+    let releaseResolve!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredResolve = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseResolve = resolve;
+    });
+    let gated = false;
+    server.mock.storage.set = async (key, value) => {
+      if (!gated && key === `session/${sessionID}/goal`) {
+        gated = true;
+        enteredResolve();
+        await release;
+      }
+      return originalSet(key, value);
+    };
+    return {
+      entered,
+      release: () => releaseResolve(),
+    };
+  }
+
+  it("serializes concurrent mutations so no update is lost", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    const recordPromise = server.callTool(
+      "record_goal_cycle",
+      { summary: "Cycle 1 implemented", checksPassed: true },
+      { sessionID: SESSION },
+    );
+    await barrier.entered;
+    const pausePromise = server.callTool(
+      "update_goal_cycle_status",
+      { action: "pause" },
+      { sessionID: SESSION, agent: "build" },
+    );
+    // Without serialization the pause reads the pre-record state and writes it back while
+    // record_goal_cycle's write is delayed, so the recorded cycle would be lost.
+    await wait(20);
+    barrier.release();
+    await Promise.all([recordPromise, pausePromise]);
+
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.cycle, 1, "recorded cycle must not be lost");
+    assert.equal(goal?.cycles.length, 1);
+    assert.equal(goal?.status, "paused", "concurrent pause must not be lost");
+    assert.equal(goal?.stopReason, "awaiting_user");
+  });
+
+  it("does not block mutations on another session while one session is blocked", async () => {
+    const server = await boot();
+    const OTHER = "ses_other";
+    await startAndApprove(server, SESSION);
+    await startAndApprove(server, OTHER);
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    const blocked = server.callTool(
+      "record_goal_cycle",
+      { summary: "Blocked session cycle", checksPassed: true },
+      { sessionID: SESSION },
+    );
+    await barrier.entered;
+    try {
+      const other = await withTimeout(
+        server.callRpc("pause", { sessionID: OTHER, reason: "other_paused" }),
+        500,
+        "a different session was blocked by the locked session",
+      );
+      assert.equal(other.goal?.status, "paused");
+      const otherGoal = await server.currentGoal(OTHER);
+      assert.equal(otherGoal?.status, "paused");
+      assert.equal(otherGoal?.stopReason, "other_paused");
+    } finally {
+      barrier.release();
+      await blocked;
+    }
+    assert.equal((await server.currentGoal(SESSION))?.cycle, 1);
+  });
+
+  it("releases the session lock after a rejected mutation", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await assert.rejects(
+      server.callTool("complete_goal_cycle", { status: "complete", evidence: "premature" }, { sessionID: SESSION }),
+      /exit gate/i,
+    );
+    const recorded = await withTimeout(
+      server.callTool(
+        "record_goal_cycle",
+        { summary: "After rejected mutation", checksPassed: true },
+        { sessionID: SESSION },
+      ),
+      500,
+      "the session lock was not released after a rejected mutation",
+    );
+    assert.equal(recorded.metadata?.cycle, 1);
+    assert.equal((await server.currentGoal(SESSION))?.cycle, 1);
+  });
+
+  it("serializes archive mutations with goal mutations (clear does not archive stale state)", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    const recordPromise = server.callTool(
+      "record_goal_cycle",
+      { summary: "Archived cycle", checksPassed: true },
+      { sessionID: SESSION },
+    );
+    await barrier.entered;
+    const clearPromise = server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
+    await wait(20);
+    barrier.release();
+    await Promise.all([recordPromise, clearPromise]);
+
+    assert.equal(await server.currentGoal(SESSION), null, "clear must run after the recorded cycle");
+    const archived = await loadArchive(server.mock.storage, SESSION);
+    assert.equal(archived.length, 1);
+    assert.equal(archived[0]?.reason, "cleared");
+    assert.equal(archived[0]?.goal.cycle, 1, "archive must contain the recorded cycle, not stale state");
+  });
+
+  it("does not let a blocked event on one session delay events for another session", async () => {
+    const server = await boot();
+    const OTHER = "ses_other";
+    await startAndApprove(server, SESSION);
+    await startAndApprove(server, OTHER);
+    const barrier = gateNextGoalSet(server, SESSION);
+
+    const blockedMutation = server.callTool(
+      "record_goal_cycle",
+      { summary: "Holding session A lock", checksPassed: true },
+      { sessionID: SESSION },
+    );
+    await barrier.entered;
+
+    // This event needs session A's lock, which the blocked mutation holds.
+    await server.emitEvent({
+      type: "session.execution.failed",
+      data: { sessionID: SESSION, error: { type: "rate_limit", message: "Rate limit", status: 429 } },
+    });
+    // Session B's event must still be consumed while session A stays blocked.
+    await server.emitEvent({
+      type: "session.execution.failed",
+      data: { sessionID: OTHER, error: { type: "rate_limit", message: "Rate limit", status: 429 } },
+    });
+
+    try {
+      const otherGoal = await withTimeout(
+        (async () => {
+          for (let i = 0; i < 50; i += 1) {
+            const goal = await server.currentGoal(OTHER);
+            if (goal?.status === "usageLimited") return goal;
+            await wait(10);
+          }
+          return await server.currentGoal(OTHER);
+        })(),
+        500,
+        "event for another session was blocked behind session A",
+      );
+      assert.equal(otherGoal?.status, "usageLimited");
+      assert.equal((await server.currentGoal(SESSION))?.status, "active");
+    } finally {
+      barrier.release();
+      await blockedMutation;
+    }
+
+    const sessionAGoal = await withTimeout(
+      (async () => {
+        for (let i = 0; i < 50; i += 1) {
+          const goal = await server.currentGoal(SESSION);
+          if (goal?.status === "usageLimited") return goal;
+          await wait(10);
+        }
+        return await server.currentGoal(SESSION);
+      })(),
+      500,
+      "queued session A event did not complete after releasing its lock",
+    );
+    assert.equal(sessionAGoal?.status, "usageLimited");
+    assert.equal(sessionAGoal?.cycle, 1, "blocked mutation and later event must both apply");
+  });
+
+  it("preserves per-session event ordering", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+
+    // shutdown interruption pauses the goal; the later failure event must observe that paused
+    // state and not overwrite it with usageLimited.
+    await server.emitEvent({
+      type: "session.execution.interrupted",
+      data: { sessionID: SESSION, reason: "shutdown" },
+    });
+    await server.emitEvent({
+      type: "session.execution.failed",
+      data: { sessionID: SESSION, error: { type: "rate_limit", message: "Rate limit", status: 429 } },
+    });
+    await wait(30);
+
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.status, "paused");
+    assert.equal(goal?.stopReason, "shutdown");
   });
 });
 
