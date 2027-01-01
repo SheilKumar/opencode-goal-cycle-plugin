@@ -1013,7 +1013,7 @@ describe("archive, replace, history bounds", () => {
     );
   });
 
-  it("clear archives the goal and removes the active state", async () => {
+  it("clear archives an open goal as cancelled/closed and removes the active state", async () => {
     const storage = new MemoryStorage();
     await createApprovedGoal(storage);
     const result = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_000 });
@@ -1022,9 +1022,95 @@ describe("archive, replace, history bounds", () => {
     const archive = await loadArchive(storage, SESSION);
     assert.equal(archive.length, 1);
     assert.equal(archive[0]?.reason, "cleared");
-    assert.equal(archive[0]?.goal.id, "goal-1");
+    assert.equal(archive[0]?.archivedAt, 9_000);
+    const archived = archive[0]!.goal;
+    assert.equal(archived.id, "goal-1");
+    assert.equal(archived.status, "cancelled");
+    assert.equal(archived.phase, "cancelled");
+    assert.equal(archived.stopReason, "cleared");
+    assert.equal(archived.closedAt, 9_000);
+    assert.equal(archived.updatedAt, 9_000);
+    assert.equal(archived.lastStatus, "active");
+    const clearedEvent = archived.history.at(-1);
+    assert.equal(clearedEvent?.type, "cleared");
+    assert.equal(clearedEvent?.detail, "Goal cycle cleared");
+    assert.equal(clearedEvent?.timestamp, 9_000);
     const second = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_500 });
     assert.deepEqual(second, { cleared: false, archived: false });
+  });
+
+  it("clear archives a paused open goal as cancelled/closed", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    await pauseGoalCycle(storage, { sessionID: SESSION, reason: "awaiting_user", now: 2_000 });
+    const result = await clearGoalCycle(storage, { sessionID: SESSION, now: 9_000 });
+    assert.deepEqual(result, { cleared: true, archived: true });
+    const archived = (await loadArchive(storage, SESSION))[0]!.goal;
+    assert.equal(archived.status, "cancelled");
+    assert.equal(archived.phase, "cancelled");
+    assert.equal(archived.stopReason, "cleared");
+    assert.equal(archived.closedAt, 9_000);
+    assert.equal(archived.lastStatus, "paused");
+    assert.equal(archived.history.at(-1)?.type, "cleared");
+  });
+
+  it("clear preserves the final status and history of already-closed goals", async () => {
+    // Completed goal.
+    const completedStorage = new MemoryStorage();
+    await createApprovedGoal(completedStorage);
+    await recordGoalCycle(completedStorage, { sessionID: SESSION, summary: "done", checksPassed: true, now: 3_000 });
+    await completeGoalCycle(completedStorage, {
+      sessionID: SESSION,
+      status: "complete",
+      evidence: "all tests pass",
+      now: 4_000,
+    });
+    const completedBefore = (await loadGoal(completedStorage, SESSION))!;
+    await clearGoalCycle(completedStorage, { sessionID: SESSION, now: 9_000 });
+    const completedArchive = await loadArchive(completedStorage, SESSION);
+    assert.equal(completedArchive.length, 1);
+    assert.equal(completedArchive[0]?.reason, "cleared");
+    const completed = completedArchive[0]!.goal;
+    assert.equal(completed.status, "complete");
+    assert.equal(completed.phase, "complete");
+    assert.equal(completed.stopReason, null);
+    assert.equal(completed.closedAt, 4_000);
+    assert.deepEqual(completed.history, completedBefore.history);
+    assert.equal(completed.history.some((event) => event.type === "cleared"), false);
+
+    // Unmet goal.
+    const unmetStorage = new MemoryStorage();
+    await createApprovedGoal(unmetStorage);
+    await completeGoalCycle(unmetStorage, {
+      sessionID: SESSION,
+      status: "unmet",
+      blocker: "Missing credentials",
+      now: 5_000,
+    });
+    const unmetBefore = (await loadGoal(unmetStorage, SESSION))!;
+    await clearGoalCycle(unmetStorage, { sessionID: SESSION, now: 9_000 });
+    const unmet = (await loadArchive(unmetStorage, SESSION))[0]!.goal;
+    assert.equal(unmet.status, "unmet");
+    assert.equal(unmet.phase, "unmet");
+    assert.equal(unmet.stopReason, "unmet");
+    assert.equal(unmet.closedAt, 5_000);
+    assert.deepEqual(unmet.history, unmetBefore.history);
+    assert.equal(unmet.history.some((event) => event.type === "cleared"), false);
+
+    // User-interrupted cancellation keeps its phase, stopReason, closedAt, and history.
+    const interruptedStorage = new MemoryStorage();
+    await createApprovedGoal(interruptedStorage);
+    await stopGoalCycle(interruptedStorage, { sessionID: SESSION, reason: "interrupted", now: 6_000 });
+    const interruptedBefore = (await loadGoal(interruptedStorage, SESSION))!;
+    await clearGoalCycle(interruptedStorage, { sessionID: SESSION, now: 9_000 });
+    const interrupted = (await loadArchive(interruptedStorage, SESSION))[0]!.goal;
+    assert.equal(interrupted.status, "cancelled");
+    assert.equal(interrupted.phase, "implementing");
+    assert.equal(interrupted.stopReason, "interrupted");
+    assert.equal(interrupted.closedAt, 6_000);
+    assert.equal(isResumableGoal(interrupted), true);
+    assert.deepEqual(interrupted.history, interruptedBefore.history);
+    assert.equal(interrupted.history.some((event) => event.type === "cleared"), false);
   });
 
   it("bounds the archive to 25 entries and lifecycle history to 100 events", async () => {
