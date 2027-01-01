@@ -217,7 +217,10 @@ export function createGoalCycleState(input: CreateGoalCycleInput): GoalCycleStat
   const options = input.options ?? DEFAULT_GOAL_CYCLE_OPTIONS;
   const now = input.now ?? Date.now();
   const objective = validateObjective(input.objective, options.maxObjectiveChars);
-  const phase = input.phase ?? "selecting_models";
+  const models = mergeModels(emptyModels(options), input.models);
+  const selectionComplete =
+    models.implementers.length > 0 && (models.skipReview || models.reviewers.length > 0);
+  const phase = input.phase ?? (selectionComplete ? "planning" : "selecting_models");
   if (!CREATION_PHASES.includes(phase)) {
     throw new GoalCycleError(
       "invalid",
@@ -231,7 +234,7 @@ export function createGoalCycleState(input: CreateGoalCycleInput): GoalCycleStat
     objective,
     status: "active",
     phase,
-    models: mergeModels(emptyModels(options), input.models),
+    models,
     plan: freshPlan(),
     implementerSessions: {},
     cycle: 0,
@@ -536,6 +539,17 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
     }
   }
 
+  if (
+    input.phase === undefined &&
+    goal.phase === "selecting_models" &&
+    goal.models.implementers.length > 0 &&
+    (goal.models.skipReview || goal.models.reviewers.length > 0)
+  ) {
+    goal.phase = "planning";
+    changes.push("phase set to planning once models were selected");
+    mutated = true;
+  }
+
   applyOptionLimits(goal, options);
   const limitsAfter = JSON.stringify([
     goal.maxAutoTurns,
@@ -554,6 +568,91 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
   if (mutated || limitsBefore !== limitsAfter) {
     await saveGoal(storage, goal);
   }
+  return goal;
+}
+
+export interface SaveGoalPlanDraftInput {
+  sessionID: string;
+  criteria?: string[];
+  verificationCommands?: string[];
+  summary?: string | null;
+  options?: GoalCycleOptions;
+  now?: number;
+}
+
+/**
+ * Save or update a draft plan (criteria, verification commands, summary) and
+ * move the goal to `awaiting_approval` without approving it. The hard gate stays
+ * closed until the user explicitly approves through `approveGoalPlan`.
+ */
+export async function saveGoalPlanDraft(storage: StorageLike, input: SaveGoalPlanDraftInput): Promise<GoalCycleState> {
+  const now = input.now ?? Date.now();
+  const options = input.options ?? DEFAULT_GOAL_CYCLE_OPTIONS;
+  const goal = await loadGoal(storage, input.sessionID);
+  if (!goal) {
+    throw new GoalCycleError(
+      "not_found",
+      `No goal cycle exists for this session. Start one with /${options.commandName} <objective> first.`,
+    );
+  }
+  if (isClosedStatus(goal.status)) {
+    throw new GoalCycleError("closed", `Goal cycle is already ${goal.status}; its plan cannot be edited.`);
+  }
+  if (goal.status !== "active") {
+    throw new GoalCycleError(
+      "paused",
+      `Goal cycle is ${goal.status}${goal.stopReason ? ` (${goal.stopReason})` : ""}; resume it before editing the plan.`,
+    );
+  }
+
+  let criteria: string[];
+  if (input.criteria === undefined) {
+    criteria = [...goal.plan.criteria];
+  } else {
+    if (!Array.isArray(input.criteria)) {
+      throw new GoalCycleError("invalid", "draft_goal_cycle_plan requires a criteria array of acceptance criteria.");
+    }
+    criteria = normalizeStringList(input.criteria);
+  }
+  if (criteria.length === 0) {
+    throw new GoalCycleError(
+      "invalid",
+      "draft_goal_cycle_plan requires at least one concrete, testable acceptance criterion.",
+    );
+  }
+
+  let verificationCommands: string[];
+  if (input.verificationCommands === undefined) {
+    verificationCommands = [...goal.plan.verificationCommands];
+  } else {
+    if (!Array.isArray(input.verificationCommands)) {
+      throw new GoalCycleError("invalid", "verificationCommands must be an array of strings.");
+    }
+    verificationCommands = normalizeStringList(input.verificationCommands);
+  }
+
+  let summary: string | null = goal.plan.summary;
+  if (input.summary !== undefined) {
+    if (input.summary !== null && typeof input.summary !== "string") {
+      throw new GoalCycleError("invalid", "Plan summary must be a string.");
+    }
+    const trimmed = (input.summary ?? "").trim();
+    summary = trimmed ? truncateText(trimmed, 4_000) : null;
+  }
+
+  goal.plan = { approved: false, approvedAt: null, criteria, verificationCommands, summary };
+  goal.phase = "awaiting_approval";
+  goal.noProgressTurns = 0;
+  goal.continuationFailures = 0;
+  applyOptionLimits(goal, options);
+  goal.updatedAt = now;
+  pushHistory(
+    goal,
+    "plan_drafted",
+    `Draft plan saved with ${criteria.length} acceptance criteria and ${verificationCommands.length} verification commands`,
+    now,
+  );
+  await saveGoal(storage, goal);
   return goal;
 }
 
