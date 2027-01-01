@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- Stop auto-continuation prompts from nudging the coordinator into another implement/fix/review
+  cycle when the exit gate is already met; the continuation prompt now instructs calling
+  `complete_goal_cycle` with `status: "complete"` and concrete `evidence` (verification results,
+  review outcome, acceptance-criteria coverage), while gate-unmet prompts keep the existing
+  phase-specific next-step and "keep cycling" guidance. When checks pass but the latest cycle
+  still lists open `blockers`, the continuation prompt defers completion and instructs resolving
+  and re-verifying them or closing as `unmet` with a `blocker`.
 - Reset plan approval when `set_goal_cycle` / `update_goal_cycle_status` moves a goal from an
   implementation phase (`implementing`/`verifying`/`reviewing`) back to a pre-approval phase
   (`selecting_models`/`planning`/`awaiting_approval`), retaining the draft `criteria`,
