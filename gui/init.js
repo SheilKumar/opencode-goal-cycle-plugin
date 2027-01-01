@@ -4,6 +4,7 @@
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
+const shared = require("./shared.cjs");
 
 const STATUSES = ["active", "paused", "budgetLimited", "usageLimited", "complete", "unmet", "cancelled"];
 
@@ -58,32 +59,6 @@ function elapsedMs(goal) {
   return Math.max(0, (goal.closedAt !== null ? goal.closedAt : Date.now()) - goal.activeSince);
 }
 
-function formatElapsed(ms) {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const seconds = totalSeconds % 60;
-  const totalMinutes = Math.floor(totalSeconds / 60);
-  const minutes = totalMinutes % 60;
-  const hours = Math.floor(totalMinutes / 60);
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
-  if (totalMinutes > 0) return `${totalMinutes}m ${String(seconds).padStart(2, "0")}s`;
-  return `${seconds}s`;
-}
-
-function truncateLine(text, max) {
-  const normalized = String(text || "").replace(/\s+/g, " ").trim();
-  if (normalized.length <= max) return normalized;
-  return `${normalized.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
-}
-
-function phaseLabel(goal) {
-  if (!goal.phase) return "";
-  return goal.phase.replace(/_/g, " ");
-}
-
-function isClosedStatus(status) {
-  return status === "complete" || status === "unmet" || status === "cancelled";
-}
-
 function promptLabel(status) {
   switch (status) {
     case "paused":
@@ -104,7 +79,7 @@ function promptLabel(status) {
 
 function pillView(goal) {
   if (!goal) return null;
-  const progress = isClosedStatus(goal.status) ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
+  const progress = shared.formatProgress(goal.status, goal.phase, goal.cycle);
   const base = promptLabel(goal.status);
   const status = goal.status;
   if (status === "complete") {
@@ -122,65 +97,32 @@ function pillView(goal) {
   return { label: `${base} · ${progress}`, icon: "outline-steer", tone: "accent", title: goal.objective || base };
 }
 
-function modelsLine(goal) {
-  const implementers = goal.models.implementers.length ? goal.models.implementers.join(", ") : "(unset)";
-  const reviewers = goal.models.skipReview
-    ? "skipped"
-    : goal.models.reviewers.length
-      ? goal.models.reviewers.join(", ")
-      : "(unset)";
-  return `Impl: ${implementers} · Rev: ${reviewers}`;
-}
-
 function detailLines(goal) {
   const maxTurns = goal.maxAutoTurns === null ? "unlimited" : String(goal.maxAutoTurns);
+  const maxDetail = shared.DIALOG_DETAIL_MAX_CHARS;
   const lines = [];
-  lines.push(`Cycle ${goal.cycle} · Auto-turns ${goal.autoTurns}/${maxTurns} · Elapsed ${formatElapsed(elapsedMs(goal))}`);
-  lines.push(`Models: ${modelsLine(goal)}`);
-  if (goal.plan.approved) {
-    lines.push(
-      `Plan: approved · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`,
-    );
-  } else if (goal.plan.criteria.length > 0) {
-    lines.push(
-      `Plan: draft awaiting approval · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`,
-    );
-  } else {
-    lines.push("Plan: not drafted yet");
-  }
-  const latest = goal.cycles.length ? goal.cycles[goal.cycles.length - 1] : null;
-  if (latest) {
-    const checks = latest.checksPassed ? "checks passed" : "checks failed";
-    const issues = latest.materialIssues === 0 ? "review clean" : `${latest.materialIssues} material issue(s)`;
-    lines.push(truncateLine(`Latest cycle (#${latest.cycle}): ${checks} · ${issues} · ${latest.summary || ""}`, 160));
-  } else {
-    lines.push("Latest cycle: none recorded yet");
-  }
+  lines.push(
+    `Cycle ${goal.cycle} · Auto-turns ${goal.autoTurns}/${maxTurns} · Elapsed ${shared.formatElapsed(elapsedMs(goal))}`,
+  );
+  lines.push(`Models: ${shared.formatModelsLine(goal)}`);
+  lines.push(shared.formatPlanLine(goal));
+  lines.push(shared.formatLatestCycleLine(goal, maxDetail));
   if (goal.status === "paused" || goal.status === "budgetLimited" || goal.status === "usageLimited" || goal.status === "cancelled") {
     lines.push(`Stop reason: ${goal.stopReason || goal.status}`);
   }
   if (goal.status === "unmet" && goal.blocker) {
-    lines.push(truncateLine(`Blocker: ${goal.blocker}`, 160));
+    lines.push(shared.truncateLine(`Blocker: ${goal.blocker}`, maxDetail));
   }
   if (goal.status === "complete" && goal.completionEvidence) {
-    lines.push(truncateLine(`Evidence: ${goal.completionEvidence}`, 160));
+    lines.push(shared.truncateLine(`Evidence: ${goal.completionEvidence}`, maxDetail));
   }
   return lines;
 }
 
 function statusText(goal) {
-  const labels = {
-    active: "ACTIVE",
-    paused: "PAUSED",
-    budgetLimited: "BUDGET LIMITED",
-    usageLimited: "USAGE LIMITED",
-    complete: "COMPLETE",
-    unmet: "UNMET",
-    cancelled: "CANCELLED",
-  };
-  const label = labels[goal.status] || goal.status.toUpperCase();
-  const progress = isClosedStatus(goal.status) ? `cycle ${goal.cycle}` : `${phaseLabel(goal)} · cycle ${goal.cycle}`;
-  return `${label} · ${progress} · ${formatElapsed(elapsedMs(goal))}`;
+  const label = shared.goalStatusBadge(goal.status);
+  const progress = shared.formatProgress(goal.status, goal.phase, goal.cycle);
+  return `${label} · ${progress} · ${shared.formatElapsed(elapsedMs(goal))}`;
 }
 
 function statusColor(goal) {
@@ -193,8 +135,10 @@ function statusColor(goal) {
 }
 
 function isResumable(goal) {
-  if (goal.status === "active" || goal.status === "complete" || goal.status === "unmet") return false;
-  if (goal.status === "cancelled") return goal.stopReason === "interrupted";
+  if (goal.status === "active") return false;
+  if (shared.isClosedStatus(goal.status)) {
+    return goal.status === "cancelled" && goal.stopReason === "interrupted";
+  }
   return true;
 }
 

@@ -255,7 +255,8 @@ The TUI plugin (`./tui`):
   clickable actions, plus `Esc` to close.
 - Appends the more detailed **Goal Cycle** block to `sidebar.content` with the status badge, phase,
   cycle counter, auto-turns, live elapsed time, selected models, and the latest cycle summary / stop
-  reason / objective.
+  reason / objective. Closed goals show closed progress (`cycle N`) without a retained phase,
+  matching the prompt-footer pill and the Desktop GUI.
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
 - Loads each session's state lazily, deduplicating concurrent loads and reusing a successful initial
@@ -338,7 +339,7 @@ python3 -m py_compile .github/scripts/release.py
 - `src/prompts.ts` — coordinator workflow prompt, session instruction block, continuation and
   wrap-up prompts.
 - `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
-  report formatting.
+  report formatting; consumes the shared pure formatting helpers in `gui/shared.cjs`.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
 - `src/lock.ts` — dependency-free keyed async lock that serializes per-session mutations.
 - `src/validate.ts` — tool input coercion helpers.
@@ -347,6 +348,10 @@ python3 -m py_compile .github/scripts/release.py
   command palette entries.
 - `gui/plugin.toml`, `gui/init.js` — OpenCode Desktop GUI plugin: composer pill and detail
   popover backed by the `goal-cycle` RPC.
+- `gui/shared.cjs` — dependency-free pure formatting helpers shared by the Desktop GUI
+  (`gui/init.js`), the state machine (`src/state.ts`), and the TUI/shared view layer
+  (`src/view.ts`): elapsed time, truncation, closed-status detection, status badge/progress,
+  dialog detail length, and models/plan/latest-cycle lines.
 
 `npm test` runs the TypeScript tests directly with Node's native type stripping and
 `node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.

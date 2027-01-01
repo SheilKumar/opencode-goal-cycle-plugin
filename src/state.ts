@@ -6,6 +6,7 @@
  * in explicitly, so the whole lifecycle is unit-testable without a live server.
  */
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import {
   DEFAULT_GOAL_CYCLE_OPTIONS,
   GOAL_CYCLE_PHASES,
@@ -20,6 +21,20 @@ import {
   type GoalCycleState,
   type GoalCycleStatus,
 } from "./types.ts";
+
+interface SharedStatusHelpers {
+  isClosedStatus(status: GoalCycleStatus): boolean;
+}
+
+function loadSharedStatusHelpers(): SharedStatusHelpers {
+  const loaded = createRequire(import.meta.url)("../gui/shared.cjs") as Partial<SharedStatusHelpers>;
+  if (typeof loaded.isClosedStatus !== "function") {
+    throw new Error("gui/shared.cjs is missing required export isClosedStatus");
+  }
+  return { isClosedStatus: loaded.isClosedStatus };
+}
+
+const sharedStatus = loadSharedStatusHelpers();
 
 export const MAX_HISTORY_EVENTS = 100;
 export const MAX_ARCHIVE_ENTRIES = 25;
@@ -63,7 +78,7 @@ function isGoalCyclePhase(value: unknown): value is GoalCyclePhase {
 }
 
 export function isClosedStatus(status: GoalCycleStatus): boolean {
-  return status === "complete" || status === "unmet" || status === "cancelled";
+  return sharedStatus.isClosedStatus(status);
 }
 
 export function isTerminalPhase(phase: GoalCyclePhase): boolean {

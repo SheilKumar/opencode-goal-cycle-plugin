@@ -2,6 +2,7 @@
  * Pure presentation helpers shared by the server (status/history reports) and
  * the TUI (sidebar block and dialogs).
  */
+import { createRequire } from "node:module";
 import { elapsedMs, isResumableGoal } from "./state.ts";
 import type {
   GoalCycleArchiveEntry,
@@ -10,39 +11,63 @@ import type {
   GoalCycleStatus,
 } from "./types.ts";
 
+interface SharedFormatting {
+  DIALOG_DETAIL_MAX_CHARS: number;
+  isClosedStatus(status: GoalCycleStatus): boolean;
+  formatElapsed(ms: number): string;
+  truncateLine(text: string, max: number): string;
+  goalStatusBadge(status: GoalCycleStatus): string;
+  formatProgress(status: GoalCycleStatus, phase: string, cycle: number): string;
+  formatModelsLine(goal: GoalCycleState): string;
+  formatPlanLine(goal: GoalCycleState): string;
+  formatLatestCycleLine(goal: GoalCycleState, maxChars: number): string;
+}
+
+type SharedFunctionName = Exclude<keyof SharedFormatting, "DIALOG_DETAIL_MAX_CHARS">;
+
+const REQUIRED_SHARED_FUNCTIONS: readonly SharedFunctionName[] = [
+  "isClosedStatus",
+  "formatElapsed",
+  "truncateLine",
+  "goalStatusBadge",
+  "formatProgress",
+  "formatModelsLine",
+  "formatPlanLine",
+  "formatLatestCycleLine",
+];
+
+function loadSharedFormatting(): SharedFormatting {
+  const loaded = createRequire(import.meta.url)("../gui/shared.cjs") as Partial<SharedFormatting>;
+  for (const name of REQUIRED_SHARED_FUNCTIONS) {
+    if (typeof loaded[name] !== "function") {
+      throw new Error(`gui/shared.cjs is missing required export ${name}`);
+    }
+  }
+  if (typeof loaded.DIALOG_DETAIL_MAX_CHARS !== "number") {
+    throw new Error("gui/shared.cjs is missing required export DIALOG_DETAIL_MAX_CHARS");
+  }
+  return loaded as SharedFormatting;
+}
+
+const shared = loadSharedFormatting();
+
 /** A closed goal stays visible in the sidebar for this long after it closed. */
 export const RECENT_CLOSED_WINDOW_MS = 5 * 60_000;
 
 export const SIDEBAR_DETAIL_MAX_CHARS = 76;
-export const DIALOG_DETAIL_MAX_CHARS = 160;
+export const DIALOG_DETAIL_MAX_CHARS = shared.DIALOG_DETAIL_MAX_CHARS;
 
 export function truncateLine(text: string, max: number): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length <= max) return normalized;
-  return `${normalized.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+  return shared.truncateLine(text, max);
 }
 
 /** Format a duration in ms as `45s`, `2m 05s`, or `1h 02m`. */
 export function formatElapsed(ms: number): string {
-  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  const seconds = totalSeconds % 60;
-  const totalMinutes = Math.floor(totalSeconds / 60);
-  const minutes = totalMinutes % 60;
-  const hours = Math.floor(totalMinutes / 60);
-  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
-  if (totalMinutes > 0) return `${totalMinutes}m ${String(seconds).padStart(2, "0")}s`;
-  return `${seconds}s`;
+  return shared.formatElapsed(ms);
 }
 
 export function goalStatusBadge(status: GoalCycleStatus): string {
-  switch (status) {
-    case "budgetLimited":
-      return "BUDGET LIMITED";
-    case "usageLimited":
-      return "USAGE LIMITED";
-    default:
-      return status.toUpperCase();
-  }
+  return shared.goalStatusBadge(status);
 }
 
 /** Compact label used by the prompt-footer pill, modelled after the built-in /goal indicator. */
@@ -81,6 +106,9 @@ export function goalStatusColor(goalOrStatus: GoalCycleStatus): GoalStatusColor 
 }
 
 function phaseLabel(goal: GoalCycleState): string {
+  if (shared.isClosedStatus(goal.status)) {
+    return shared.formatProgress(goal.status, goal.phase, goal.cycle);
+  }
   if (goal.status === "paused") return "paused";
   return goal.phase.replace(/_/g, " ");
 }
@@ -131,12 +159,7 @@ export interface PromptStatusViewModel {
 export function buildPromptStatusView(goal: GoalCycleState | null, now: number): PromptStatusViewModel | null {
   if (!isGoalVisibleInSidebar(goal, now)) return null;
   const label = promptStatusLabel(goal.status);
-  const parts: string[] = [];
-  const closed = goal.status === "complete" || goal.status === "unmet" || goal.status === "cancelled";
-  if (!closed) parts.push(goal.phase.replace(/_/g, " "));
-  parts.push(`cycle ${goal.cycle}`);
-  parts.push(formatElapsed(elapsedMs(goal, now)));
-  const progress = parts.join(" · ");
+  const progress = `${shared.formatProgress(goal.status, goal.phase, goal.cycle)} · ${formatElapsed(elapsedMs(goal, now))}`;
   return {
     goalID: goal.id,
     status: goal.status,
@@ -170,24 +193,9 @@ export function buildGoalDetailView(goal: GoalCycleState, now: number): GoalDeta
       `Elapsed ${formatElapsed(elapsedMs(goal, now))}`,
   );
   lines.push(`Models: ${formatModelsLine(goal)}`);
-  lines.push(
-    goal.plan.approved
-      ? `Plan: approved · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`
-      : goal.plan.criteria.length > 0
-        ? `Plan: draft awaiting approval · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`
-        : "Plan: not drafted yet",
-  );
-
+  lines.push(shared.formatPlanLine(goal));
+  lines.push(shared.formatLatestCycleLine(goal, DIALOG_DETAIL_MAX_CHARS));
   const latest = goal.cycles.at(-1);
-  if (latest) {
-    const checks = latest.checksPassed ? "checks passed" : "checks failed";
-    const issues = latest.materialIssues === 0 ? "review clean" : `${latest.materialIssues} material issue(s)`;
-    lines.push(
-      truncateLine(`Latest cycle (#${latest.cycle}): ${checks} · ${issues} · ${latest.summary}`, DIALOG_DETAIL_MAX_CHARS),
-    );
-  } else {
-    lines.push("Latest cycle: none recorded yet");
-  }
 
   switch (goal.status) {
     case "paused":
@@ -234,13 +242,7 @@ export function buildGoalDetailView(goal: GoalCycleState, now: number): GoalDeta
 }
 
 export function formatModelsLine(goal: GoalCycleState): string {
-  const implementers = goal.models.implementers.length > 0 ? goal.models.implementers.join(", ") : "(unset)";
-  const reviewers = goal.models.skipReview
-    ? "skipped"
-    : goal.models.reviewers.length > 0
-      ? goal.models.reviewers.join(", ")
-      : "(unset)";
-  return `Impl: ${implementers} · Rev: ${reviewers}`;
+  return shared.formatModelsLine(goal);
 }
 
 /**
@@ -251,10 +253,12 @@ export function buildSidebarView(goal: GoalCycleState | null, now: number): Side
   if (!isGoalVisibleInSidebar(goal, now)) return null;
   const latest = goal.cycles.at(-1);
   const badge = goalStatusBadge(goal.status);
+  const closed = shared.isClosedStatus(goal.status);
   const phase = phaseLabel(goal);
   const turns = goal.autoTurns > 0 ? ` · ${goal.autoTurns} auto-turn${goal.autoTurns === 1 ? "" : "s"}` : "";
   const elapsed = formatElapsed(elapsedMs(goal, now));
-  const summaryLine = `${phase} · Cycle ${goal.cycle}${turns} · ${elapsed}`;
+  const progress = closed ? `${phase.charAt(0).toUpperCase()}${phase.slice(1)}` : `${phase} · Cycle ${goal.cycle}`;
+  const summaryLine = `${progress}${turns} · ${elapsed}`;
 
   let detailLine: string;
   let detailLine2: string | null = null;
