@@ -12,6 +12,8 @@ import {
 } from "../src/tui.ts";
 import { parseGoalCycleOptions, type GoalCycleArchiveEntry, type GoalCycleState } from "../src/types.ts";
 import {
+  buildGoalDetailView,
+  buildPromptStatusView,
   buildSidebarView,
   formatElapsed,
   formatGoalCycleHistory,
@@ -19,6 +21,7 @@ import {
   formatModelsLine,
   goalStatusBadge,
   isGoalVisibleInSidebar,
+  promptStatusLabel,
   RECENT_CLOSED_WINDOW_MS,
   SIDEBAR_DETAIL_MAX_CHARS,
 } from "../src/view.ts";
@@ -213,6 +216,86 @@ describe("buildSidebarView", () => {
     assert.equal(goalStatusBadge("active"), "ACTIVE");
     const goal = makeGoal({ models: { implementers: [], reviewers: ["rev-a"], skipReview: false } });
     assert.equal(formatModelsLine(goal), "Impl: (unset) · Rev: rev-a");
+  });
+});
+
+describe("prompt-footer status and detail dialog views", () => {
+  const NOW = 100_000;
+
+  it("builds the compact status + key progress pill", () => {
+    assert.equal(promptStatusLabel("active"), "goal");
+    assert.equal(promptStatusLabel("paused"), "goal paused");
+    assert.equal(promptStatusLabel("budgetLimited"), "goal limited");
+    assert.equal(promptStatusLabel("usageLimited"), "goal limited");
+    assert.equal(promptStatusLabel("complete"), "goal met");
+    assert.equal(promptStatusLabel("unmet"), "goal unmet");
+    assert.equal(promptStatusLabel("cancelled"), "goal cancelled");
+
+    assert.equal(buildPromptStatusView(null, NOW), null);
+
+    const active = makeGoal({ phase: "implementing", cycle: 2, activeSince: NOW - 80_000 });
+    const activeView = buildPromptStatusView(active, NOW);
+    assert.ok(activeView);
+    assert.equal(activeView.text, "◎ goal · implementing · cycle 2 · 1m 20s");
+    assert.equal(activeView.color, "active");
+
+    const paused = makeGoal({ status: "paused", phase: "verifying", cycle: 1, activeSince: NOW - 5_000 });
+    assert.equal(buildPromptStatusView(paused, NOW)?.text, "◎ goal paused · verifying · cycle 1 · 5s");
+
+    const complete = makeGoal({ status: "complete", phase: "complete", cycle: 3, activeSince: NOW - 65_000 });
+    assert.equal(buildPromptStatusView(complete, NOW)?.text, "◎ goal met · cycle 3 · 1m 05s");
+    assert.equal(buildPromptStatusView(complete, NOW)?.color, "complete");
+
+    const old = makeGoal({
+      status: "complete",
+      phase: "complete",
+      closedAt: NOW - RECENT_CLOSED_WINDOW_MS - 1,
+      activeSince: 0,
+    });
+    assert.equal(buildPromptStatusView(old, NOW), null);
+  });
+
+  it("builds the detail dialog view with status, progress, models, latest cycle, and actions", () => {
+    const goal = makeGoal({
+      phase: "implementing",
+      cycle: 2,
+      autoTurns: 3,
+      activeSince: NOW - 80_000,
+      models: { implementers: ["impl-a"], reviewers: ["rev-b"], skipReview: false },
+      plan: {
+        approved: true,
+        approvedAt: 11_000,
+        criteria: ["tests pass", "typecheck passes"],
+        verificationCommands: ["npm test"],
+        summary: "Plan",
+      },
+      cycles: [
+        cycleRecord({ cycle: 1 }),
+        cycleRecord({ cycle: 2, summary: "Fixed review findings", materialIssues: 1, checksPassed: false }),
+      ],
+    });
+    const view = buildGoalDetailView(goal, NOW);
+    assert.equal(view.header, "Goal Cycle · ACTIVE");
+    assert.equal(view.statusLine, "Status: active · Phase: implementing");
+    assert.equal(view.objective, "Ship the sidebar widget");
+    assert.equal(view.canPause, true);
+    assert.equal(view.canResume, false);
+    assert.equal(view.canClear, true);
+    assert.match(view.lines[0] ?? "", /Cycle 2 \(max unlimited\) · Auto-turns 3\/25 · Elapsed 1m 20s/);
+    assert.match(view.lines[1] ?? "", /Impl: impl-a · Rev: rev-b/);
+    assert.match(view.lines[2] ?? "", /Plan: approved · 2 acceptance criteria · 1 verification command/);
+    assert.match(view.lines[3] ?? "", /Latest cycle \(#2\): checks failed · 1 material issue\(s\) · Fixed review findings/);
+
+    const paused = makeGoal({ status: "paused", stopReason: "stuck_loop", phase: "implementing" });
+    const pausedView = buildGoalDetailView(paused, NOW);
+    assert.equal(pausedView.canPause, false);
+    assert.equal(pausedView.canResume, true);
+    assert.match(pausedView.lines.at(-1) ?? "", /Stop reason: stuck_loop/);
+
+    const complete = makeGoal({ status: "complete", phase: "complete", completionEvidence: "All green" });
+    const completeView = buildGoalDetailView(complete, NOW);
+    assert.equal(completeView.canResume, false);
+    assert.match(completeView.lines.at(-1) ?? "", /Evidence: All green/);
   });
 });
 
@@ -569,12 +652,14 @@ function command(mock: MockTui, id: string): { id: string; title: string; run: (
 }
 
 describe("TUI plugin setup", () => {
-  it("registers the sidebar slot and command palette entries", () => {
+  it("registers the sidebar slot, prompt-footer status slot, and command palette entries", () => {
     const mock = createMockTui();
     const cleanup = setupTui(mock.context);
-    assert.equal(mock.slotClaims.length, 1);
+    assert.equal(mock.slotClaims.length, 2);
     assert.equal(mock.slotClaims[0]?.append, "sidebar.content");
     assert.equal(typeof mock.slotClaims[0]?.render, "function");
+    assert.equal(mock.slotClaims[1]?.append, "prompt.footer.status");
+    assert.equal(typeof mock.slotClaims[1]?.render, "function");
     assert.equal(mock.state.handlers.length, 1, "subscribed to RPC updated events");
 
     assert.equal(mock.layer?.mode, "global");
@@ -592,7 +677,7 @@ describe("TUI plugin setup", () => {
     ]);
 
     cleanup();
-    assert.equal(mock.slotDisposed, 1);
+    assert.equal(mock.slotDisposed, 2);
     assert.equal(mock.state.unsubscribed, 1);
   });
 

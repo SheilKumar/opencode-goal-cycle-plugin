@@ -17,15 +17,19 @@ It ports the `/goal-cycle` workflow into durable plugin state with:
 - **Stuck-loop guardrail**: two consecutive cycles with the same normalized blocker (or the same
   failing verification summary / unreduced material-issue count) pause the goal with
   `stopReason: "stuck_loop"` so the coordinator asks the user how to proceed.
-- **Budgets and auto-continuation**: after each finished coordinator turn the plugin schedules a
-  delayed continuation prompt until the goal completes, pauses, or hits `max_auto_turns`,
-  `max_duration_seconds`, `max_cycles`, `max_prompt_failures`, or the no-progress guard.
+- **Budgets and auto-continuation**: when the coordinator session is about to go idle the plugin
+  schedules a delayed continuation (as a hidden synthetic message, not a queued user prompt) until
+  the goal completes, pauses, or hits `max_auto_turns`, `max_duration_seconds`, `max_cycles`,
+  `max_prompt_failures`, or the no-progress guard. Continuation waits for any running subagent (or
+  other session-owned background work) to finish first, so nothing is queued behind an active
+  implementer/reviewer.
 - **Compaction-proof session instructions**: a compact state block is kept in sync via
   `ctx.session.instructions.entry` (key `goal-cycle`) while a goal is active, paused, or limited,
   and removed once the goal is closed or cleared.
 - **Plan-mode protection**: goal cycles are not started, resumed, or auto-continued from restricted
   agents (`plan` by default) unless `allow_goal_execution_from_plan` is enabled.
-- **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a live sidebar status block and
+- **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a compact prompt-footer status
+  pill (click for a detail dialog with pause/resume/clear), a live sidebar status block, and
   command palette entries.
 
 ## Install and configure
@@ -138,13 +142,15 @@ response tells the coordinator to ask the user how to proceed.
 
 ### Lifecycle, budgets, and auto-continuation
 
-- `session.execution.succeeded` → when the goal is `active`, `auto_continue` is enabled, the plan is
-  approved, the phase is `implementing`, `verifying`, or `reviewing`, and the session is not in a
-  restricted agent, the plugin schedules a continuation prompt after
-  `min_continue_interval_seconds`.
+- `experimental.idle` session hook → when the goal is `active`, `auto_continue` is enabled, the
+  plan is approved, the phase is `implementing`, `verifying`, or `reviewing`, the session is not
+  in a restricted agent, and the session owns no still-running subagent/image/video/codemode work,
+  the plugin schedules a continuation after `min_continue_interval_seconds`. The continuation is
+  delivered with `ctx.session.synthetic` (hidden from the timeline, never a queued user prompt).
+  If a subagent is still running, the hook returns and runs again when that work finishes.
 - Before scheduling it accounts for progress: a finished turn with no goal change since the last
   continuation increments `noProgressTurns`; reaching `max_no_progress_turns` pauses with
-  `stopReason: "no_progress"` and a wrap-up prompt.
+  `stopReason: "no_progress"` and a wrap-up message.
 - Reaching `max_auto_turns`, `max_duration_seconds` (measured from the last resume), or
   `max_cycles` without a passing exit gate sets `status: "budgetLimited"` with a wrap-up prompt.
 - `session.execution.failed` with a usage/rate-limit error (HTTP 429 or a matching message) sets
@@ -159,10 +165,17 @@ response tells the coordinator to ask the user how to proceed.
 
 The TUI plugin (`./tui`):
 
-- Appends a compact **Goal Cycle** block to the `sidebar.content` slot while a session has an
-  active, paused, limited, or recently closed goal (closed goals stay visible for 5 minutes). It
-  shows the status badge, phase, cycle counter, auto-turns, live elapsed time, selected models, and
-  the latest cycle summary / stop reason / objective.
+- Appends a compact **prompt-footer status pill** to `prompt.footer.status` while a session has an
+  active, paused, limited, or recently closed goal (closed goals stay visible for 5 minutes),
+  modelled after the built-in `/goal` indicator: `◎ goal · implementing · cycle 2 · 1m 20s` (with
+  `goal paused`, `goal limited`, `goal met`, `goal unmet`, or `goal cancelled` labels and status
+  colors). Clicking it opens a detail dialog showing the objective, status/phase, cycle/auto-turn
+  budget, elapsed time, models, plan summary, latest cycle, and stop reason/blocker/evidence.
+- The detail dialog supports **Pause** (`p`), **Resume** (`r`), and **Clear** (`x`) with matching
+  clickable actions, plus `Esc` to close.
+- Appends the more detailed **Goal Cycle** block to `sidebar.content` with the status badge, phase,
+  cycle counter, auto-turns, live elapsed time, selected models, and the latest cycle summary / stop
+  reason / objective.
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
 
@@ -222,11 +235,13 @@ python3 -m py_compile .github/scripts/release.py
   detection, budgets, archiving, continuation evaluation).
 - `src/prompts.ts` — coordinator workflow prompt, session instruction block, continuation and
   wrap-up prompts.
-- `src/view.ts` — sidebar view model and status/history report formatting.
+- `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
+  report formatting.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
 - `src/validate.ts` — tool input coercion helpers.
 - `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
-- `src/tui.ts` — TUI plugin: RPC state controller, sidebar slot, command palette entries.
+- `src/tui.ts` — TUI plugin: RPC state controller, prompt-footer pill, detail dialog, sidebar slot,
+  command palette entries.
 
 `npm test` runs the TypeScript tests directly with Node's native type stripping and
 `node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.

@@ -10,6 +10,23 @@ export interface MockPromptCall {
   files?: unknown;
 }
 
+export interface MockSyntheticCall {
+  sessionID: string;
+  text: string;
+  description?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export type MockIdleBackground = {
+  kind: "subagent" | "shell" | "image" | "video" | "codemode";
+  sessionID: string;
+  childSessionID?: string;
+  agent?: string;
+  description?: string;
+  shellID?: string;
+  command?: string;
+};
+
 type StreamEvent = { type: string; data: Record<string, unknown> };
 type RpcHandler = (input: unknown, context: { signal: AbortSignal; error: (...args: unknown[]) => never }) => Promise<unknown>;
 
@@ -99,6 +116,7 @@ function defaultAgent(id: string) {
 
 export interface MockSessionApi {
   prompt: (input: MockPromptCall) => Promise<unknown>;
+  synthetic: (input: MockSyntheticCall) => Promise<unknown>;
   get: (input: { sessionID: string }) => Promise<{ id: string; agent?: string }>;
 }
 
@@ -114,7 +132,10 @@ export interface MockServer {
   rpcEvents: Array<{ name: string; data: any }>;
   rpcEmits: Array<{ name: string; data: any }>;
   prompts: MockPromptCall[];
+  synthetics: MockSyntheticCall[];
   promptError: Error | null;
+  syntheticError: Error | null;
+  hooks: Map<string, Array<(event: any) => Promise<void> | void>>;
   instructions: Map<string, Map<string, unknown>>;
   instructionCalls: Array<{ op: "put" | "remove"; sessionID: string; key: string; value?: unknown }>;
   sessionAgents: Map<string, string>;
@@ -140,6 +161,16 @@ export function createMockServer(): MockServer {
         });
         return { id: "inbox-user" };
       },
+      synthetic: async (input: MockSyntheticCall) => {
+        if (mock.syntheticError) throw mock.syntheticError;
+        mock.synthetics.push({
+          sessionID: input.sessionID,
+          text: input.text,
+          description: input.description,
+          metadata: input.metadata,
+        });
+        return { id: "inbox-synthetic" };
+      },
       get: async ({ sessionID }: { sessionID: string }) => ({
         id: sessionID,
         agent: mock.sessionAgents.get(sessionID),
@@ -153,7 +184,10 @@ export function createMockServer(): MockServer {
     rpcEvents: [],
     rpcEmits: [],
     prompts: [],
+    synthetics: [],
     promptError: null,
+    syntheticError: null,
+    hooks: new Map(),
     instructions: new Map(),
     instructionCalls: [],
     sessionAgents: new Map(),
@@ -250,7 +284,23 @@ export function createMockServer(): MockServer {
     },
     session: {
       prompt: (input: MockPromptCall) => mock.mockSession.prompt(input),
+      synthetic: (input: MockSyntheticCall) => mock.mockSession.synthetic(input),
       get: (input: { sessionID: string }) => mock.mockSession.get(input),
+      hook: async (name: string, callback: (event: any) => Promise<void> | void) => {
+        const list = mock.hooks.get(name) ?? [];
+        list.push(callback);
+        mock.hooks.set(name, list);
+        return {
+          dispose: async () => {
+            mock.disposed.push("session.hook");
+            const entries = mock.hooks.get(name) ?? [];
+            mock.hooks.set(
+              name,
+              entries.filter((entry) => entry !== callback),
+            );
+          },
+        };
+      },
       instructions: {
         entry: {
           put: async (input: { sessionID: string; key: string; value: unknown }) => {
@@ -286,6 +336,7 @@ export interface RunningServer {
   mock: MockServer;
   cleanup: () => Promise<void>;
   emitEvent: (event: StreamEvent) => Promise<void>;
+  emitIdle: (sessionID: string, background?: MockIdleBackground[]) => Promise<void>;
   callCommand: (
     name: string,
     input: { sessionID: string; text: string; delivery?: "steer" | "queue" },
@@ -309,6 +360,14 @@ export async function startServer(options: Record<string, unknown> = {}): Promis
   const emitEvent = async (event: StreamEvent): Promise<void> => {
     mock.bus.emit(event);
     await wait(0);
+    await wait(0);
+  };
+
+  const emitIdle = async (sessionID: string, background: MockIdleBackground[] = []): Promise<void> => {
+    const callbacks = [...(mock.hooks.get("experimental.idle") ?? [])];
+    for (const callback of callbacks) {
+      await callback({ sessionID, background });
+    }
     await wait(0);
   };
 
@@ -359,6 +418,7 @@ export async function startServer(options: Record<string, unknown> = {}): Promis
     mock,
     cleanup,
     emitEvent,
+    emitIdle,
     callCommand,
     callTool,
     callRpc,
