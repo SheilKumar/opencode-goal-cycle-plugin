@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+- Remove unreachable `usage_limit` and `stuck` branches from `formatWrapUpPrompt` and derive
+  `WrapUpKind` from `ContinuationWrapUp`, so the wrap-up prompt kinds match every value passed at
+  runtime (`budget`, `no_progress`, `continuation_failed`); usage-limit and stuck-loop state
+  transitions are unchanged.
+
 ### Fixed
 - Retry the TUI initial goal load on a subsequent `ensure`/`refresh` after a transient RPC failure
   instead of permanently caching the failure; concurrent loads still share one request and a
