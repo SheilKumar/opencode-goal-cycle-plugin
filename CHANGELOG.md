@@ -13,6 +13,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
   create goals or enter implementation phases, `approve_goal_cycle_plan` cannot approve, and
   `update_goal_cycle_status` rejects implementation phase updates and safely treats missing agent
   context as unrestricted instead of the literal string `"undefined"`.
+- Make `update_goal_cycle_status` atomic for combined action+phase calls: the full combination is
+  validated before mutating state, cancelling the continuation timer, or emitting the RPC `updated`
+  event, so invalid calls (such as resume + `implementing` without an approved plan) have no effect.
 
 ## [0.4.0] - 2027-01-01
 

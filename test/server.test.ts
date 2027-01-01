@@ -9,7 +9,7 @@ import {
   REVIEWER_SYSTEM_PROMPT,
   setup,
 } from "../src/server.ts";
-import { loadArchive, loadGoal } from "../src/state.ts";
+import { loadArchive, loadGoal, saveGoal } from "../src/state.ts";
 import { GoalCycleError } from "../src/types.ts";
 import { createMockServer, startServer, wait, type RunningServer } from "./mock-server.ts";
 
@@ -1286,6 +1286,193 @@ describe("goal-cycle tools", () => {
     );
     assert.match(String(phase.content), /Phase set to reviewing/);
     assert.equal((await server.currentGoal(SESSION))?.phase, "reviewing");
+  });
+
+  it("update_goal_cycle_status rejects invalid combined action+phase atomically", async () => {
+    // resume + implementation phase without an approved plan
+    const server = await boot();
+    await startGoal(server, "Atomic rejection goal");
+    await server.callTool("set_goal_cycle", { phase: "awaiting_approval" }, { sessionID: SESSION });
+    await server.callTool("update_goal_cycle_status", { action: "pause" }, { sessionID: SESSION });
+    const paused = await server.currentGoal(SESSION);
+    assert.ok(paused);
+    assert.equal(paused.status, "paused");
+    assert.equal(paused.plan.approved, false);
+    const emitsBefore = server.mock.rpcEmits.length;
+    const instructionsBefore = server.mock.instructionCalls.length;
+    await assert.rejects(
+      server.callTool(
+        "update_goal_cycle_status",
+        { action: "resume", phase: "implementing" },
+        { sessionID: SESSION },
+      ),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+    );
+    assert.deepEqual(await server.currentGoal(SESSION), paused);
+    assert.equal(server.mock.rpcEmits.length, emitsBefore);
+    assert.equal(server.mock.instructionCalls.length, instructionsBefore);
+
+    // pause + implementation phase on an active goal without an approved plan
+    const activeServer = await boot();
+    await startGoal(activeServer, "Active atomic rejection goal");
+    await activeServer.callTool("set_goal_cycle", { phase: "planning" }, { sessionID: SESSION });
+    const activeBefore = await activeServer.currentGoal(SESSION);
+    const activeEmitsBefore = activeServer.mock.rpcEmits.length;
+    await assert.rejects(
+      activeServer.callTool(
+        "update_goal_cycle_status",
+        { action: "pause", phase: "implementing" },
+        { sessionID: SESSION },
+      ),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "invalid",
+    );
+    assert.deepEqual(await activeServer.currentGoal(SESSION), activeBefore);
+    assert.equal(activeServer.mock.rpcEmits.length, activeEmitsBefore);
+  });
+
+  it("update_goal_cycle_status applies valid combined action+phase atomically with one RPC event", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool("update_goal_cycle_status", { action: "pause" }, { sessionID: SESSION });
+    const emitsBefore = server.mock.rpcEmits.length;
+    const instructionsBefore = server.mock.instructionCalls.length;
+    const resumed = await server.callTool(
+      "update_goal_cycle_status",
+      { action: "resume", phase: "reviewing" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(resumed.content), /Goal resumed/);
+    assert.match(String(resumed.content), /Phase set to reviewing/);
+    assert.equal(resumed.metadata?.status, "active");
+    assert.equal(resumed.metadata?.phase, "reviewing");
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.status, "active");
+    assert.equal(goal?.phase, "reviewing");
+    assert.equal(server.mock.rpcEmits.length, emitsBefore + 1);
+    assert.equal(server.mock.rpcEmits.at(-1)?.name, "updated");
+    assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.status, "active");
+    assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.phase, "reviewing");
+    assert.equal(server.mock.instructionCalls.length, instructionsBefore + 1);
+    assert.match(server.instructionsText(SESSION) ?? "", /Status: active \| Phase: reviewing/);
+
+    // Pause + pre-approval phase change is valid without an approved plan.
+    const pre = await boot();
+    await startGoal(pre, "Pre-approval combined goal");
+    await pre.callTool("set_goal_cycle", { phase: "planning" }, { sessionID: SESSION });
+    const preEmits = pre.mock.rpcEmits.length;
+    const paused = await pre.callTool(
+      "update_goal_cycle_status",
+      { action: "pause", phase: "awaiting_approval" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(paused.content), /Goal paused/);
+    assert.match(String(paused.content), /Phase set to awaiting_approval/);
+    const preGoal = await pre.currentGoal(SESSION);
+    assert.equal(preGoal?.status, "paused");
+    assert.equal(preGoal?.phase, "awaiting_approval");
+    assert.equal(pre.mock.rpcEmits.length, preEmits + 1);
+
+    // Resuming a paused unapproved goal with a pre-approval phase update is also valid.
+    const resumedPre = await pre.callTool(
+      "update_goal_cycle_status",
+      { action: "resume", phase: "planning" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(resumedPre.content), /Goal resumed/);
+    const resumedPreGoal = await pre.currentGoal(SESSION);
+    assert.equal(resumedPreGoal?.status, "active");
+    assert.equal(resumedPreGoal?.phase, "planning");
+  });
+
+  it("update_goal_cycle_status rejects missing and closed goals without side effects", async () => {
+    const noGoal = await boot();
+    const emitsBefore = noGoal.mock.rpcEmits.length;
+    const instructionsBefore = noGoal.mock.instructionCalls.length;
+    await assert.rejects(
+      noGoal.callTool("update_goal_cycle_status", { action: "resume" }, { sessionID: SESSION }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "not_found" &&
+        error.message === "No goal cycle exists for this session.",
+    );
+    await assert.rejects(
+      noGoal.callTool("update_goal_cycle_status", { phase: "planning" }, { sessionID: SESSION }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "not_found" &&
+        /Start one with \/goal-cycle <objective>/.test(error.message),
+    );
+    assert.equal(await noGoal.currentGoal(SESSION), null);
+    assert.equal(noGoal.mock.rpcEmits.length, emitsBefore);
+    assert.equal(noGoal.mock.instructionCalls.length, instructionsBefore);
+
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      { summary: "Done", checksPassed: true, materialIssues: 0 },
+      { sessionID: SESSION },
+    );
+    await server.callTool("complete_goal_cycle", { status: "complete", evidence: "verified" }, { sessionID: SESSION });
+    const closed = await server.currentGoal(SESSION);
+    assert.equal(closed?.status, "complete");
+    const closedEmits = server.mock.rpcEmits.length;
+    const closedInstructions = server.mock.instructionCalls.length;
+    await assert.rejects(
+      server.callTool("update_goal_cycle_status", { action: "resume" }, { sessionID: SESSION }),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "closed",
+    );
+    await assert.rejects(
+      server.callTool(
+        "update_goal_cycle_status",
+        { action: "resume", phase: "reviewing" },
+        { sessionID: SESSION },
+      ),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "closed",
+    );
+    await assert.rejects(
+      server.callTool(
+        "update_goal_cycle_status",
+        { action: "pause", phase: "planning" },
+        { sessionID: SESSION },
+      ),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "closed",
+    );
+    assert.deepEqual(await server.currentGoal(SESSION), closed);
+    assert.equal(server.mock.rpcEmits.length, closedEmits);
+    assert.equal(server.mock.instructionCalls.length, closedInstructions);
+  });
+
+  it("rejected update_goal_cycle_status leaves a pending continuation timer intact", async () => {
+    const server = await boot({ min_continue_interval_seconds: 0.3 });
+    await startAndApprove(server);
+    await server.emitIdle(SESSION);
+    const goal = await server.currentGoal(SESSION);
+    assert.ok(goal);
+    assert.equal(server.mock.synthetics.length, 0);
+
+    // Make the stored plan unapproved so resume+implementing is rejected.
+    const unapproved = { ...goal, plan: { ...goal.plan, approved: false } };
+    await saveGoal(server.mock.storage, unapproved);
+    const emitsBefore = server.mock.rpcEmits.length;
+    await assert.rejects(
+      server.callTool(
+        "update_goal_cycle_status",
+        { action: "resume", phase: "implementing" },
+        { sessionID: SESSION },
+      ),
+      (error: unknown) => error instanceof GoalCycleError && error.code === "invalid",
+    );
+    assert.deepEqual(await server.currentGoal(SESSION), unapproved);
+    assert.equal(server.mock.rpcEmits.length, emitsBefore);
+
+    // Restore the approved state before the timer fires; only an uncancelled timer delivers a continuation.
+    await saveGoal(server.mock.storage, goal);
+    await wait(420);
+    assert.equal(server.mock.synthetics.length, 1);
   });
 
   it("complete_goal_cycle enforces every exit-gate condition and reports all failures", async () => {
