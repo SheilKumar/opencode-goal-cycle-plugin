@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2027-01-01
+
+### Changed
+- Remove standalone pause_goal_cycle and resume_goal_cycle commands
+
 ## [0.1.2] - 2027-01-01
 
 ### Fixed
@@ -43,7 +48,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.1.2...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.1.3...main
+[0.1.3]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.3
 [0.1.2]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.2
 [0.1.1]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.1
 [0.1.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.0
