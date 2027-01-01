@@ -1908,6 +1908,83 @@ describe("event loop and auto-continuation", () => {
     assert.equal(server.mock.rpcEmits.at(-1)?.data.goal.autoTurns, 1);
   });
 
+  it("auto-continues with completion instructions after a clean passing cycle is recorded", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      {
+        summary: "Implemented feature and addressed review",
+        checksPassed: true,
+        verificationSummary: "npm test and npm run typecheck passed",
+        materialIssues: 0,
+      },
+      { sessionID: SESSION },
+    );
+    await server.emitIdle(SESSION);
+    await wait(TICK);
+
+    assert.equal(server.mock.synthetics.length, 1, "continuation is still sent to instruct completion");
+    const message = lastSynthetic(server);
+    assert.match(message.text, /The exit gate is met for goal/);
+    assert.match(message.text, /Call `complete_goal_cycle` with `status: "complete"` and concrete `evidence`/);
+    assert.match(message.text, /verification results, review outcome, and acceptance-criteria coverage/);
+    assert.match(message.text, /Latest cycle \(#1\): checksPassed=true, materialIssues=0/);
+    assert.doesNotMatch(message.text, /Implement or fix/i);
+    assert.doesNotMatch(message.text, /start Cycle 1/i);
+    assert.doesNotMatch(message.text, /Launch a fresh/i);
+    assert.doesNotMatch(message.text, /keep cycling/i);
+    assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
+  });
+
+  it("keeps gate-unmet continuation guidance when checks fail or review issues remain", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      { summary: "Tests pass but review found a material issue", checksPassed: true, materialIssues: 1 },
+      { sessionID: SESSION },
+    );
+    await server.emitIdle(SESSION);
+    await wait(TICK);
+
+    assert.equal(server.mock.synthetics.length, 1);
+    const message = lastSynthetic(server);
+    assert.match(message.text, /Continue the active goal cycle/);
+    assert.match(message.text, /Next step: Implement or fix the confirmed issues/);
+    assert.match(message.text, /keep cycling until the exit gate passes/);
+    assert.doesNotMatch(message.text, /The exit gate is met/);
+    assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
+  });
+
+  it("defers completion guidance when checks pass but the latest cycle has open blockers", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      {
+        summary: "Checks and review pass, waiting on credential",
+        checksPassed: true,
+        materialIssues: 0,
+        blockers: ["awaiting external credential"],
+      },
+      { sessionID: SESSION },
+    );
+    await server.emitIdle(SESSION);
+    await wait(TICK);
+
+    assert.equal(server.mock.synthetics.length, 1);
+    const message = lastSynthetic(server);
+    assert.match(message.text, /open blockers remain for goal/);
+    assert.match(message.text, /Open blockers: awaiting external credential/);
+    assert.match(message.text, /Resolve every open blocker and re-verify before completing/);
+    assert.match(message.text, /`complete_goal_cycle` with `status: "unmet"` and a `blocker`/);
+    assert.doesNotMatch(message.text, /exit gate is already met/i);
+    assert.doesNotMatch(message.text, /do not start another pass/i);
+    assert.doesNotMatch(message.text, /Implement or fix/i);
+    assert.equal((await server.currentGoal(SESSION))?.autoTurns, 1);
+  });
+
   it("waits for a running subagent instead of queueing continuations into the main chat", async () => {
     const server = await boot({ min_continue_interval_seconds: 0 });
     await startAndApprove(server);

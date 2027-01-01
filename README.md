@@ -127,7 +127,9 @@ the fact. Disabling `skipReview` is always allowed.
 3. **Implement → verify → review → fix cycles** — the coordinator runs the implementer subagents
    with the selected implementer model(s), verifies integrated checks, runs fresh reviewer
    subagents with the selected reviewer model(s) unless review is skipped, reconciles findings,
-   and records each cycle with `record_goal_cycle`. Cycles repeat until the exit gate passes.
+   and records each cycle with `record_goal_cycle`. Cycles repeat until the exit gate passes; once
+   the recorded state already meets the exit gate, the coordinator closes the goal instead of
+   starting another cycle.
 4. **Close** — `complete_goal_cycle` with evidence (`status: "complete"`) or a blocker
    (`status: "unmet"`).
 
@@ -196,6 +198,13 @@ response tells the coordinator to ask the user how to proceed.
   the plugin schedules a continuation after `min_continue_interval_seconds`. The continuation is
   delivered with `ctx.session.synthetic` (hidden from the timeline, never a queued user prompt).
   If a subagent is still running, the hook returns and runs again when that work finishes.
+- When the exit gate is already met (approved plan, recorded cycle, latest checks passing, and zero
+  unresolved material review issues unless review was skipped), the continuation prompt instructs
+  `complete_goal_cycle` with `status: "complete"` and concrete `evidence` (verification results,
+  review outcome, acceptance-criteria coverage) instead of prompting another implement/verify/review
+  cycle. If the latest cycle still lists open `blockers`, the prompt instead defers completion:
+  resolve and re-verify the blockers before completing, or close as `unmet` with a `blocker` if the
+  goal genuinely cannot be met.
 - Before scheduling it accounts for progress: a finished turn with no goal change since the last
   continuation increments `noProgressTurns`; reaching `max_no_progress_turns` pauses with
   `stopReason: "no_progress"` and a wrap-up message.

@@ -38,6 +38,7 @@ import {
   validateObjective,
   type StorageLike,
 } from "../src/state.ts";
+import { formatContinuationPrompt } from "../src/prompts.ts";
 import {
   DEFAULT_GOAL_CYCLE_OPTIONS,
   GoalCycleError,
@@ -1512,6 +1513,164 @@ describe("auto-continuation evaluation", () => {
     assert.equal(goal.autoTurns, 0);
     assert.equal(goal.lastContinuationAt, null);
     assert.equal(goal.history.at(-1)?.type, "plan_approved");
+  });
+});
+
+describe("formatContinuationPrompt", () => {
+  it("instructs complete_goal_cycle with evidence when the exit gate is met", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: gateMet } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Implemented feature X and fixed review findings",
+      checksPassed: true,
+      verificationSummary: "npm test and npm run typecheck passed",
+      materialIssues: 0,
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(gateMet), true);
+    const prompt = formatContinuationPrompt(gateMet);
+    assert.match(prompt, /The exit gate is met for goal goal-1/);
+    assert.match(prompt, /Phase: implementing \| Cycle 1 of unlimited/);
+    assert.match(prompt, /Objective: Ship feature X/);
+    assert.match(prompt, /Acceptance criteria:/);
+    assert.match(prompt, /All tests pass/);
+    assert.match(prompt, /Verification commands:/);
+    assert.match(prompt, /npm test/);
+    assert.match(prompt, /Latest cycle \(#1\): checksPassed=true, materialIssues=0/);
+    assert.match(prompt, /Implemented feature X and fixed review findings/);
+    assert.match(prompt, /npm test and npm run typecheck passed/);
+    assert.match(prompt, /Call `complete_goal_cycle` with `status: "complete"` and concrete `evidence`/);
+    assert.match(prompt, /verification results, review outcome, and acceptance-criteria coverage/);
+    assert.doesNotMatch(prompt, /Continue the active goal cycle/);
+    assert.doesNotMatch(prompt, /Implement or fix/i);
+    assert.doesNotMatch(prompt, /start Cycle 1/i);
+    assert.doesNotMatch(prompt, /Launch a fresh/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+    assert.doesNotMatch(prompt, /Next step: Implement/);
+    assert.doesNotMatch(prompt, /record_goal_cycle/);
+  });
+
+  it("treats a clean passing cycle as gate-met when review is skipped", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Done without reviewers",
+      checksPassed: true,
+      verificationSummary: "all checks passed",
+      materialIssues: 2,
+      now: 3_000,
+    });
+    const skipReviewGoal: GoalCycleState = {
+      ...recorded,
+      models: { ...recorded.models, skipReview: true },
+    };
+    assert.equal(isExitGateMet(skipReviewGoal), true);
+    const prompt = formatContinuationPrompt(skipReviewGoal);
+    assert.match(prompt, /The exit gate is met/);
+    assert.match(prompt, /Call `complete_goal_cycle` with `status: "complete"`/);
+    assert.doesNotMatch(prompt, /Implement or fix/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+    assert.doesNotMatch(prompt, /open blockers remain/i);
+  });
+
+  it("defers completion when checks pass but the latest cycle has open blockers", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Checks and review clean, waiting on production access",
+      checksPassed: true,
+      verificationSummary: "all checks passed",
+      materialIssues: 0,
+      blockers: ["awaiting external credential"],
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(recorded), true);
+    const prompt = formatContinuationPrompt(recorded);
+    assert.match(prompt, /The exit gate checks passed, but open blockers remain for goal goal-1/);
+    assert.match(prompt, /Latest cycle \(#1\): checksPassed=true, materialIssues=0/);
+    assert.match(prompt, /Open blockers: awaiting external credential/);
+    assert.match(prompt, /Resolve every open blocker and re-verify before completing/);
+    assert.match(prompt, /Resolve each open blocker listed above and re-verify/);
+    assert.match(prompt, /`complete_goal_cycle` with `status: "complete"` and concrete `evidence`/);
+    assert.match(prompt, /`complete_goal_cycle` with `status: "unmet"` and a `blocker`/);
+    assert.match(prompt, /Do not start another implement\/fix\/review cycle by default/);
+    assert.doesNotMatch(prompt, /exit gate is already met/i);
+    assert.doesNotMatch(prompt, /The exit gate is met/);
+    assert.doesNotMatch(prompt, /do not start another pass/i);
+    assert.doesNotMatch(prompt, /Next step: Implement/);
+    assert.doesNotMatch(prompt, /start Cycle 1/i);
+    assert.doesNotMatch(prompt, /Launch a fresh/i);
+    assert.doesNotMatch(prompt, /keep cycling/i);
+  });
+
+  it("keeps gate-unmet next-step guidance when no cycle is recorded", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    assert.equal(isExitGateMet(goal), false);
+    const prompt = formatContinuationPrompt(goal);
+    assert.match(prompt, /\[goal-cycle\] Continue the active goal cycle/);
+    assert.match(prompt, /Latest cycle: none recorded yet — start Cycle 1 \(implement → verify → review\)\./);
+    assert.match(prompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(prompt, /keep cycling until the exit gate passes/);
+    assert.doesNotMatch(prompt, /The exit gate is met/);
+    assert.doesNotMatch(prompt, /exit gate is already met/i);
+  });
+
+  it("keeps gate-unmet next-step guidance when checks fail or material issues remain", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const { goal: failedChecks } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Tests still failing",
+      checksPassed: false,
+      verificationSummary: "1 failing test",
+      now: 3_000,
+    });
+    assert.equal(isExitGateMet(failedChecks), false);
+    const failedPrompt = formatContinuationPrompt(failedChecks);
+    assert.match(failedPrompt, /Latest cycle \(#1\): checksPassed=false/);
+    assert.match(failedPrompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(failedPrompt, /keep cycling until the exit gate passes/);
+    assert.match(failedPrompt, /Call `complete_goal_cycle` with `status: "complete"` and `evidence` only when the exit gate is met/);
+    assert.doesNotMatch(failedPrompt, /The exit gate is met/);
+    assert.doesNotMatch(failedPrompt, /exit gate is already met/i);
+
+    const { goal: materialIssues } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Fixed tests but review found an issue",
+      checksPassed: true,
+      verificationSummary: "all checks pass",
+      materialIssues: 1,
+      now: 4_000,
+    });
+    assert.equal(isExitGateMet(materialIssues), false);
+    const issuesPrompt = formatContinuationPrompt(materialIssues);
+    assert.match(issuesPrompt, /Latest cycle \(#2\): checksPassed=true, materialIssues=1/);
+    assert.match(issuesPrompt, /Next step: Implement or fix the confirmed issues/);
+    assert.match(issuesPrompt, /keep cycling until the exit gate passes/);
+    assert.doesNotMatch(issuesPrompt, /The exit gate is met/);
+    assert.doesNotMatch(issuesPrompt, /exit gate is already met/i);
+  });
+
+  it("preserves phase-specific gate-unmet next steps for verifying and reviewing", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const { goal: recorded } = await recordGoalCycle(storage, {
+      sessionID: SESSION,
+      summary: "Needs another pass",
+      checksPassed: false,
+      now: 3_000,
+    });
+    const verifyingPrompt = formatContinuationPrompt({ ...recorded, phase: "verifying" });
+    assert.match(verifyingPrompt, /Next step: Run every verification command from the approved plan/);
+    assert.match(verifyingPrompt, /keep cycling until the exit gate passes/);
+    const reviewingPrompt = formatContinuationPrompt({ ...recorded, phase: "reviewing" });
+    assert.match(reviewingPrompt, /Next step: Launch a fresh `reviewer` subagent session/);
+    assert.match(reviewingPrompt, /keep cycling until the exit gate passes/);
+    assert.equal(isExitGateMet({ ...goal, phase: "reviewing", cycle: 1, cycles: recorded.cycles }), false);
   });
 });
 
