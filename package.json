@@ -1,6 +1,6 @@
 {
   "name": "opencode-goal-cycle-plugin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Goal-driven implement/verify/review/fix cycles for OpenCode V2 with durable state, an enforced exit gate, budgets, and a TUI sidebar.",
   "keywords": [
     "opencode",

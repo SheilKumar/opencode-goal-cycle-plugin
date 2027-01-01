@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.1] - 2027-01-01
+
+### Changed
+- Share GUI and TUI formatting helpers
+- Document single-instance concurrency scope of keyed lock
+
+### Fixed
+- Lock read-only goal snapshots under per-session lock
+
 ### Changed
 - Consolidate duplicated pure formatting helpers (elapsed time, truncation, closed-status
   detection, status badge/progress, dialog detail length, and models/plan/latest-cycle lines)
@@ -144,7 +153,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.0...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.1...main
+[1.0.1]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.1
 [1.0.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.0
 [0.4.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.3.0
