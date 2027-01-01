@@ -34,6 +34,7 @@ import {
   restoreContinuationStamp,
   resumeGoalCycle,
   saveGoal,
+  saveGoalPlanDraft,
   setGoalCycle,
   shouldHaveInstructions,
   stampContinuationSent,
@@ -48,6 +49,7 @@ import {
 import {
   GoalCycleError,
   parseGoalCycleOptions,
+  type GoalCycleModelSelection,
   type GoalCycleOptions,
   type GoalCyclePhase,
   type GoalCycleState,
@@ -63,7 +65,7 @@ import {
   requireRecord,
   requireString,
 } from "./validate.ts";
-import { formatGoalCycleHistory, formatGoalCycleStatus, truncateLine } from "./view.ts";
+import { formatGoalCycleHistory, formatGoalCyclePlan, formatGoalCycleStatus, formatModelsLine, truncateLine } from "./view.ts";
 
 export type ServerContext = Plugin.Context;
 
@@ -116,56 +118,152 @@ const SETTABLE_PHASES: readonly GoalCyclePhase[] = [
 // Command parsing
 // ---------------------------------------------------------------------------
 
+/** Model selection supplied through `/goal-cycle ... --implementer` / `--reviewer` flags. */
+export type ParsedModelSelection = Partial<GoalCycleModelSelection>;
+
 export type ParsedGoalCycleCommand =
   | { kind: "status" }
   | { kind: "history" }
+  | { kind: "plan" }
   | { kind: "pause" }
   | { kind: "resume" }
   | { kind: "stop" }
   | { kind: "clear" }
-  | { kind: "edit"; objective: string }
-  | { kind: "replace"; objective: string }
-  | { kind: "start"; objective: string }
+  | { kind: "models"; models: ParsedModelSelection }
+  | { kind: "edit"; objective: string; models?: ParsedModelSelection }
+  | { kind: "replace"; objective: string; models?: ParsedModelSelection }
+  | { kind: "start"; objective: string; models?: ParsedModelSelection }
   | { kind: "help" }
   | { kind: "invalid"; message: string };
 
+interface ExtractedModelFlags {
+  text: string;
+  models?: ParsedModelSelection;
+  error?: string;
+}
+
+/** Strip `--implementer <model>`, `--reviewer <model>`, and `--skip-review` flags from command text. */
+function extractModelFlags(raw: string): ExtractedModelFlags {
+  let text = raw ?? "";
+  const implementers: string[] = [];
+  const reviewers: string[] = [];
+  let skipReview = false;
+  let sawFlag = false;
+  let sawReviewer = false;
+
+  const flagPattern =
+    /(?:^|\s)--(implementers?|reviewers?)(?:=|\s+)(?:"([^"]*)"|'([^']*)'|((?!--)\S+))/g;
+  text = text.replace(
+    flagPattern,
+    (_match: string, kind: string, doubleQuoted?: string, singleQuoted?: string, bare?: string) => {
+      const value = (doubleQuoted ?? singleQuoted ?? bare ?? "").trim();
+      if (!value) return _match;
+      sawFlag = true;
+      if (kind.startsWith("implementer")) {
+        implementers.push(value);
+      } else {
+        reviewers.push(value);
+        sawReviewer = true;
+      }
+      return "";
+    },
+  );
+  const skipPattern = /(?:^|\s)--(skip-review|no-review)(?=\s|$)/g;
+  text = text.replace(skipPattern, () => {
+    sawFlag = true;
+    skipReview = true;
+    return "";
+  });
+  text = text.replace(/[ \t]+/g, " ").trim();
+  if (/(^|\s)--(implementers?|reviewers?|skip-review|no-review)(?=\s|=|$)/.test(text)) {
+    return { text, error: "Missing value for --implementer/--reviewer model flag." };
+  }
+  if (skipReview && sawReviewer) {
+    return { text, error: "Cannot combine --skip-review with --reviewer." };
+  }
+  if (!sawFlag) return { text };
+  const models: ParsedModelSelection = {};
+  if (implementers.length > 0) models.implementers = [...new Set(implementers)];
+  if (skipReview) {
+    models.skipReview = true;
+  } else if (reviewers.length > 0) {
+    models.reviewers = [...new Set(reviewers)];
+  }
+  return { text, models };
+}
+
 /** Parse the argument text of the goal-cycle command into a subcommand or a new objective. */
 export function parseGoalCycleCommand(raw: string, commandName = "goal-cycle"): ParsedGoalCycleCommand {
-  const text = (raw ?? "").trim();
-  if (!text) return { kind: "status" };
+  const extracted = extractModelFlags(raw ?? "");
+  if (extracted.error) return { kind: "invalid", message: extracted.error };
+  const text = extracted.text;
+  const models = extracted.models;
+  const rejectModels = (): ParsedGoalCycleCommand => ({
+    kind: "invalid",
+    message: `Model flags are only valid with a new/edit/replace objective or /${commandName} models.`,
+  });
+  if (!text) {
+    if (models) {
+      return {
+        kind: "invalid",
+        message: `Usage: /${commandName} <objective> --implementer <model> --reviewer <model>`,
+      };
+    }
+    return { kind: "status" };
+  }
   const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(text);
   const head = (match?.[1] ?? "").toLowerCase();
   const rest = (match?.[2] ?? "").trim();
   switch (head) {
     case "status":
-      return { kind: "status" };
+      return models ? rejectModels() : { kind: "status" };
     case "history":
-      return { kind: "history" };
+      return models ? rejectModels() : { kind: "history" };
+    case "plan":
+      return models ? rejectModels() : { kind: "plan" };
     case "pause":
-      return { kind: "pause" };
+      return models ? rejectModels() : { kind: "pause" };
     case "resume":
     case "continue":
-      return { kind: "resume" };
+      return models ? rejectModels() : { kind: "resume" };
     case "stop":
     case "cancel":
-      return { kind: "stop" };
+      return models ? rejectModels() : { kind: "stop" };
     case "clear":
     case "off":
     case "reset":
     case "none":
-      return { kind: "clear" };
+      return models ? rejectModels() : { kind: "clear" };
+    case "models":
+      if (!models) {
+        return {
+          kind: "invalid",
+          message: `Usage: /${commandName} models --implementer <model> --reviewer <model> [--skip-review]`,
+        };
+      }
+      return { kind: "models", models };
     case "help":
     case "--help":
     case "-h":
-      return { kind: "help" };
+      return models ? rejectModels() : { kind: "help" };
     case "edit":
-      if (!rest) return { kind: "invalid", message: `Usage: /${commandName} edit <objective>` };
-      return { kind: "edit", objective: rest };
+      if (!rest) {
+        return {
+          kind: "invalid",
+          message: `Usage: /${commandName} edit <objective> [--implementer <model>] [--reviewer <model>]`,
+        };
+      }
+      return { kind: "edit", objective: rest, ...(models ? { models } : {}) };
     case "replace":
-      if (!rest) return { kind: "invalid", message: `Usage: /${commandName} replace <objective>` };
-      return { kind: "replace", objective: rest };
+      if (!rest) {
+        return {
+          kind: "invalid",
+          message: `Usage: /${commandName} replace <objective> [--implementer <model>] [--reviewer <model>]`,
+        };
+      }
+      return { kind: "replace", objective: rest, ...(models ? { models } : {}) };
     default:
-      return { kind: "start", objective: text };
+      return { kind: "start", objective: text, ...(models ? { models } : {}) };
   }
 }
 
@@ -233,12 +331,12 @@ function describePhaseGuidance(goal: GoalCycleState): string {
     case "planning":
       return (
         "Next: inspect the code read-only, present a concise plan with acceptance criteria and verification commands, " +
-        'call set_goal_cycle with phase "awaiting_approval", and wait for explicit user approval.'
+        "call draft_goal_cycle_plan to save the draft and move to awaiting_approval, and wait for explicit user approval."
       );
     case "awaiting_approval":
       return (
-        "Waiting for explicit user approval. Do not implement or spawn implementers until the user approves; then " +
-        "call approve_goal_cycle_plan."
+        "Waiting for explicit user approval. If the user requests edits, revise the plan and call draft_goal_cycle_plan " +
+        "again. Do not implement or spawn implementers until the user approves; then call approve_goal_cycle_plan."
       );
     case "implementing":
     case "verifying":
@@ -657,9 +755,11 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     return [
       `Goal cycle commands (/${name}):`,
       `- /${name} — show the current goal cycle status`,
-      `- /${name} <objective> — start a new goal cycle`,
-      `- /${name} edit <objective> — update the objective and reset plan approval`,
-      `- /${name} replace <objective> — archive/cancel the current goal and start a new one`,
+      `- /${name} <objective> [--implementer <model>]... [--reviewer <model>]... [--skip-review] — start a new goal cycle`,
+      `- /${name} edit <objective> [model flags] — update the objective/models and reset plan approval`,
+      `- /${name} replace <objective> [model flags] — archive/cancel the current goal and start a new one`,
+      `- /${name} models [model flags] — update the implementer/reviewer models without changing the objective`,
+      `- /${name} plan — show the current draft/approved plan`,
       `- /${name} history — show the current and archived goal cycles`,
       `- /${name} pause | resume | stop | clear`,
     ].join("\n");
@@ -769,7 +869,11 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     );
   }
 
-  async function editFromCommand(invocation: CommandInvocation, rawObjective: string): Promise<void> {
+  async function editFromCommand(
+    invocation: CommandInvocation,
+    rawObjective: string,
+    models?: ParsedModelSelection,
+  ): Promise<void> {
     const sessionID = invocation.sessionID;
     cancelTimer(sessionID);
     const existing = await loadGoal(storage, sessionID);
@@ -781,8 +885,27 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       return;
     }
     try {
-      const goal = await setGoalCycle(storage, { sessionID, objective: rawObjective, options, now: clock() });
-      if (goal.objective === existing.objective) {
+      const goal = await setGoalCycle(storage, {
+        sessionID,
+        objective: rawObjective,
+        models,
+        options,
+        now: clock(),
+      });
+      const objectiveChanged = goal.objective !== existing.objective;
+      const modelsChanged = JSON.stringify(goal.models) !== JSON.stringify(existing.models);
+      const phaseChanged = goal.phase !== existing.phase;
+      if (!objectiveChanged) {
+        if (modelsChanged || phaseChanged) {
+          await publish(sessionID, goal);
+          await reply(
+            invocation,
+            `The goal models were updated (${formatModelsLine(goal)}). The objective is unchanged, so plan approval ` +
+              `was not reset (approved: ${goal.plan.approved ? "yes" : "no"}, phase: ${goal.phase}, cycle: ${goal.cycle}).\n\n` +
+              `Objective: ${goal.objective}`,
+          );
+          return;
+        }
         await reply(
           invocation,
           "The goal objective is unchanged, so plan approval was not reset " +
@@ -796,7 +919,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       await reply(
         invocation,
         "The goal objective was updated and plan approval was reset. Re-inspect the code (read-only), present an " +
-          'updated plan for explicit approval, record phase "awaiting_approval" with set_goal_cycle, then call ' +
+          "updated plan for explicit approval, save it with draft_goal_cycle_plan, then call " +
           "approve_goal_cycle_plan once the user approves.\n\n" +
           `New objective: ${goal.objective}`,
       );
@@ -809,7 +932,54 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     }
   }
 
-  async function startFromCommand(invocation: CommandInvocation, rawObjective: string, replace: boolean): Promise<void> {
+  async function modelsFromCommand(invocation: CommandInvocation, models: ParsedModelSelection): Promise<void> {
+    const sessionID = invocation.sessionID;
+    cancelTimer(sessionID);
+    const existing = await loadGoal(storage, sessionID);
+    if (!existing) {
+      await reply(
+        invocation,
+        `There is no goal cycle to update models for this session. Start one with \`/${options.commandName} <objective>\`.`,
+      );
+      return;
+    }
+    try {
+      const goal = await setGoalCycle(storage, { sessionID, models, options, now: clock() });
+      await publish(sessionID, goal);
+      await reply(
+        invocation,
+        `Goal cycle models updated (${formatModelsLine(goal)}). Phase: ${goal.phase}. ${describePhaseGuidance(goal)}`,
+      );
+    } catch (error) {
+      if (error instanceof GoalCycleError) {
+        await reply(invocation, error.message);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function planFromCommand(invocation: CommandInvocation): Promise<void> {
+    const goal = await loadGoal(storage, invocation.sessionID);
+    if (!goal) {
+      await reply(
+        invocation,
+        `No goal cycle is recorded for this session. Use \`/${options.commandName} <objective>\` to start one.`,
+      );
+      return;
+    }
+    await reply(
+      invocation,
+      `${formatGoalCyclePlan(goal)}\n\nReport this goal-cycle plan to the user concisely. Do not start implementation unless the user explicitly approves.`,
+    );
+  }
+
+  async function startFromCommand(
+    invocation: CommandInvocation,
+    rawObjective: string,
+    replace: boolean,
+    models?: ParsedModelSelection,
+  ): Promise<void> {
     const sessionID = invocation.sessionID;
     const agent = await resolveAgent(sessionID);
     if (isRestrictedAgent(agent)) {
@@ -832,13 +1002,17 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       const goal = await startGoalCycle(storage, {
         sessionID,
         objective,
+        models,
         options,
         now: clock(),
         archiveReason: existing && !isClosedStatus(existing.status) ? "replaced" : "new_goal",
       });
       cancelTimer(sessionID);
       await publish(sessionID, goal);
-      await reply(invocation, formatCoordinatorInstructions(goal.objective, { commandName: options.commandName }));
+      await reply(
+        invocation,
+        formatCoordinatorInstructions(goal.objective, { commandName: options.commandName, goal }),
+      );
     } catch (error) {
       if (error instanceof GoalCycleError) {
         await reply(invocation, error.message);
@@ -875,6 +1049,12 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         );
         return;
       }
+      case "plan":
+        await planFromCommand(invocation);
+        return;
+      case "models":
+        await modelsFromCommand(invocation, parsed.models);
+        return;
       case "pause":
         await pauseFromCommand(invocation, "user_paused");
         return;
@@ -888,13 +1068,13 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         await clearFromCommand(invocation);
         return;
       case "edit":
-        await editFromCommand(invocation, parsed.objective);
+        await editFromCommand(invocation, parsed.objective, parsed.models);
         return;
       case "replace":
-        await startFromCommand(invocation, parsed.objective, true);
+        await startFromCommand(invocation, parsed.objective, true, parsed.models);
         return;
       case "start":
-        await startFromCommand(invocation, parsed.objective, false);
+        await startFromCommand(invocation, parsed.objective, false, parsed.models);
         return;
       case "help":
         await reply(invocation, `Show this goal-cycle command reference to the user:\n\n${helpText()}`);
@@ -1008,6 +1188,62 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         return {
           content: `Goal cycle state updated (status: ${goal.status}, phase: ${goal.phase}, cycle: ${goal.cycle}). ${describePhaseGuidance(goal)}`,
           metadata: { sessionID, status: goal.status, phase: goal.phase, cycle: goal.cycle },
+        };
+      },
+    });
+
+    editor.add({
+      name: "draft_goal_cycle_plan",
+      description:
+        "Save or update the draft plan before implementation (summary, observable acceptance criteria, exact " +
+        "verification commands) and move the goal to phase awaiting_approval. This does NOT approve the plan. " +
+        "Present the plan to the user; call this tool again after requested edits; call approve_goal_cycle_plan only " +
+        "after explicit user approval.",
+      input: {
+        type: "object",
+        properties: {
+          summary: { type: "string", description: "Short summary of the proposed plan." },
+          criteria: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Observable, testable acceptance criteria that define done (resend the full list when editing; omit to keep the previous criteria).",
+          },
+          verificationCommands: {
+            type: "array",
+            items: { type: "string" },
+            description:
+              "Exact commands to run after each implementation or fix pass (resend the full list when editing; omit to keep the previous commands).",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "draft_goal_cycle_plan");
+        const goal = await saveGoalPlanDraft(storage, {
+          sessionID,
+          criteria: optionalStringArray(args, "criteria", "draft_goal_cycle_plan"),
+          verificationCommands: optionalStringArray(args, "verificationCommands", "draft_goal_cycle_plan"),
+          summary: optionalString(args, "summary", "draft_goal_cycle_plan"),
+          options,
+          now: clock(),
+        });
+        await publish(sessionID, goal);
+        return {
+          content:
+            `Draft plan saved (${goal.plan.criteria.length} acceptance criteria, ` +
+            `${goal.plan.verificationCommands.length} verification commands); phase is awaiting_approval. ` +
+            "The plan is NOT approved yet. Present the plan to the user for editing/approval; if they request edits, " +
+            "call draft_goal_cycle_plan again with the revised plan; call approve_goal_cycle_plan only after explicit " +
+            "user approval.",
+          metadata: {
+            sessionID,
+            status: goal.status,
+            phase: goal.phase,
+            criteria: goal.plan.criteria.length,
+            approved: false,
+          },
         };
       },
     });

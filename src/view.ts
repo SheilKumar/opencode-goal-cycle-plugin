@@ -173,7 +173,9 @@ export function buildGoalDetailView(goal: GoalCycleState, now: number): GoalDeta
   lines.push(
     goal.plan.approved
       ? `Plan: approved · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`
-      : "Plan: not approved yet",
+      : goal.plan.criteria.length > 0
+        ? `Plan: draft awaiting approval · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`
+        : "Plan: not drafted yet",
   );
 
   const latest = goal.cycles.at(-1);
@@ -376,6 +378,35 @@ export function formatGoalCycleStatus(goal: GoalCycleState | null, now: number):
   if (recent.length > 0) {
     lines.push("- Recent events:");
     for (const event of recent) lines.push(`  - [${isoTimestamp(event.timestamp)}] ${event.type}: ${event.detail}`);
+  }
+  return lines.join("\n");
+}
+
+/** Plan-focused view of a goal: approval state, criteria, and verification commands. */
+export function formatGoalCyclePlan(goal: GoalCycleState | null): string {
+  if (!goal) return "No goal cycle is recorded for this session.";
+  const lines: string[] = [];
+  lines.push(`Goal cycle plan: ${truncateLine(goal.objective, 500)}`);
+  lines.push(`- Status: ${goal.status} | Phase: ${goal.phase}`);
+  lines.push(
+    goal.plan.approved
+      ? `- Approved: yes (${isoTimestamp(goal.plan.approvedAt ?? goal.createdAt)})`
+      : goal.plan.criteria.length > 0
+        ? "- Approved: no (draft plan awaiting explicit approval or edits)"
+        : "- Approved: no (no plan drafted yet)",
+  );
+  if (goal.plan.summary) lines.push(`- Summary: ${truncateLine(goal.plan.summary, 1000)}`);
+  lines.push(`- Acceptance criteria (${goal.plan.criteria.length}):`);
+  if (goal.plan.criteria.length === 0) {
+    lines.push("  (none recorded)");
+  } else {
+    goal.plan.criteria.forEach((criterion, index) => lines.push(`  ${index + 1}. ${truncateLine(criterion, 300)}`));
+  }
+  lines.push(`- Verification commands (${goal.plan.verificationCommands.length}):`);
+  if (goal.plan.verificationCommands.length === 0) {
+    lines.push("  (none recorded)");
+  } else {
+    for (const command of goal.plan.verificationCommands) lines.push(`  - ${command}`);
   }
   return lines.join("\n");
 }

@@ -124,6 +124,48 @@ describe("parseGoalCycleCommand", () => {
       objective: "fix resume handling in the parser",
     });
   });
+
+  it("extracts --implementer/--reviewer/--skip-review model flags", () => {
+    assert.deepEqual(
+      parseGoalCycleCommand(
+        "Ship feature --implementer anthropic/claude-sonnet-5-5 --implementer=openai/gpt-6 --reviewer openai/o3",
+      ),
+      {
+        kind: "start",
+        objective: "Ship feature",
+        models: {
+          implementers: ["anthropic/claude-sonnet-5-5", "openai/gpt-6"],
+          reviewers: ["openai/o3"],
+        },
+      },
+    );
+    assert.deepEqual(parseGoalCycleCommand("--skip-review Fix bug"), {
+      kind: "start",
+      objective: "Fix bug",
+      models: { skipReview: true },
+    });
+    assert.deepEqual(parseGoalCycleCommand("replace New goal --reviewer 'openai/gpt 6'"), {
+      kind: "replace",
+      objective: "New goal",
+      models: { reviewers: ["openai/gpt 6"] },
+    });
+    assert.deepEqual(parseGoalCycleCommand("edit New goal --skip-review"), {
+      kind: "edit",
+      objective: "New goal",
+      models: { skipReview: true },
+    });
+    assert.deepEqual(parseGoalCycleCommand("models --implementer a --implementer b --reviewer r"), {
+      kind: "models",
+      models: { implementers: ["a", "b"], reviewers: ["r"] },
+    });
+    assert.deepEqual(parseGoalCycleCommand("plan"), { kind: "plan" });
+
+    assert.equal(parseGoalCycleCommand("Ship --implementer").kind, "invalid");
+    assert.equal(parseGoalCycleCommand("pause --implementer a").kind, "invalid");
+    assert.equal(parseGoalCycleCommand("Ship --skip-review --reviewer a").kind, "invalid");
+    assert.equal(parseGoalCycleCommand("models").kind, "invalid");
+    assert.equal(parseGoalCycleCommand("--implementer a").kind, "invalid");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -188,6 +230,7 @@ describe("plugin registration", () => {
         "approve_goal_cycle_plan",
         "clear_goal_cycle",
         "complete_goal_cycle",
+        "draft_goal_cycle_plan",
         "get_goal_cycle",
         "get_goal_cycle_history",
         "record_goal_cycle",
@@ -251,7 +294,8 @@ describe("/goal-cycle command", () => {
     assert.match(prompt.text, /Run a goal-driven coding loop for the goal below/);
     assert.match(prompt.text, /## 1\. Select models/);
     assert.match(prompt.text, /## 2\. Inspect and plan with the user \(read-only\)/);
-    assert.match(prompt.text, /wait for explicit user approval/);
+    assert.match(prompt.text, /Wait for explicit user approval/);
+    assert.match(prompt.text, /draft_goal_cycle_plan/);
     assert.match(prompt.text, /## 3\. Run implement → verify → review → fix cycles/);
     assert.match(prompt.text, /Stuck-loop guardrail/);
     assert.match(prompt.text, /## 4\. Final summary/);
@@ -272,6 +316,88 @@ describe("/goal-cycle command", () => {
     assert.equal(updated.length, 1);
     assert.equal(updated[0]?.data.sessionID, SESSION);
     assert.equal(updated[0]?.data.goal.objective, "Ship feature X");
+  });
+
+  it("starts directly in planning when model flags select both implementer and reviewer", async () => {
+    const server = await boot();
+    await server.callCommand("goal-cycle", {
+      sessionID: SESSION,
+      text: "Ship feature --implementer anthropic/claude-sonnet-5-5 --reviewer openai/gpt-6",
+    });
+    const goal = await server.currentGoal(SESSION);
+    assert.ok(goal);
+    assert.equal(goal.objective, "Ship feature");
+    assert.equal(goal.phase, "planning");
+    assert.deepEqual(goal.models, {
+      implementers: ["anthropic/claude-sonnet-5-5"],
+      reviewers: ["openai/gpt-6"],
+      skipReview: false,
+    });
+    const prompt = lastPrompt(server);
+    assert.match(
+      prompt.text,
+      /Recorded model selection — Implementer\(s\): anthropic\/claude-sonnet-5-5; Reviewer\(s\): openai\/gpt-6\./,
+    );
+    assert.match(prompt.text, /skip section 1 and go directly to section 2/);
+  });
+
+  it("keeps model selection open when only one role or --skip-review is supplied", async () => {
+    const server = await boot();
+    await server.callCommand("goal-cycle", {
+      sessionID: SESSION,
+      text: "Ship feature --implementer anthropic/claude",
+    });
+    let goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "selecting_models");
+    assert.deepEqual(goal?.models.implementers, ["anthropic/claude"]);
+    assert.match(lastPrompt(server).text, /ask the user only for the missing role\(s\)/);
+
+    const fresh = await boot();
+    await fresh.callCommand("goal-cycle", { sessionID: SESSION, text: "Skip review --skip-review" });
+    goal = await fresh.currentGoal(SESSION);
+    assert.equal(goal?.phase, "selecting_models");
+    assert.deepEqual(goal?.models, { implementers: [], reviewers: [], skipReview: true });
+    assert.match(lastPrompt(fresh).text, /some roles are already configured/i);
+  });
+
+  it("models subcommand updates models without resetting the objective and advances to planning", async () => {
+    const server = await boot();
+    await startGoal(server, "Keep objective");
+    server.mock.prompts.length = 0;
+    await server.callCommand("goal-cycle", {
+      sessionID: SESSION,
+      text: "models --implementer impl-a --reviewer rev-b",
+    });
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.objective, "Keep objective");
+    assert.equal(goal?.phase, "planning");
+    assert.deepEqual(goal?.models, {
+      implementers: ["impl-a"],
+      reviewers: ["rev-b"],
+      skipReview: false,
+    });
+    const reply = lastPrompt(server).text;
+    assert.match(reply, /Goal cycle models updated \(Impl: impl-a · Rev: rev-b\)/);
+    assert.match(reply, /inspect the code read-only/);
+  });
+
+  it("plan subcommand shows the draft/approved plan", async () => {
+    const server = await boot();
+    await startGoal(server, "Draft goal for plan command");
+    await server.callCommand("goal-cycle", { sessionID: SESSION, text: "models --implementer a --reviewer b" });
+    await server.callTool(
+      "draft_goal_cycle_plan",
+      { criteria: ["criterion one"], verificationCommands: ["npm test"], summary: "Draft summary" },
+      { sessionID: SESSION },
+    );
+    server.mock.prompts.length = 0;
+    await server.callCommand("goal-cycle", { sessionID: SESSION, text: "plan" });
+    const reply = lastPrompt(server).text;
+    assert.match(reply, /Goal cycle plan: Draft goal for plan command/);
+    assert.match(reply, /Approved: no \(draft plan awaiting explicit approval or edits\)/);
+    assert.match(reply, /Summary: Draft summary/);
+    assert.match(reply, /1\. criterion one/);
+    assert.match(reply, /- npm test/);
   });
 
   it("rejects a second goal while an open goal exists and points at replace/edit/clear", async () => {
@@ -355,6 +481,26 @@ describe("/goal-cycle command", () => {
     assert.match(freshReply, /objective is unchanged/);
     assert.match(freshReply, /approved: no/);
     assert.equal((await fresh.currentGoal(SESSION))?.phase, "selecting_models");
+  });
+
+  it("edit with model flags updates models while keeping objective and plan approval", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    server.mock.prompts.length = 0;
+    await server.callCommand("goal-cycle", {
+      sessionID: SESSION,
+      text: "edit Ship feature X --implementer impl-x --reviewer rev-y",
+    });
+    const goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.objective, "Ship feature X");
+    assert.equal(goal?.plan.approved, true);
+    assert.equal(goal?.phase, "implementing");
+    assert.deepEqual(goal?.models, {
+      implementers: ["impl-x"],
+      reviewers: ["rev-y"],
+      skipReview: false,
+    });
+    assert.match(lastPrompt(server).text, /The goal models were updated \(Impl: impl-x · Rev: rev-y\)/);
   });
 
   it("pause persists immediately, removes nothing from instructions, and acknowledges", async () => {
@@ -552,16 +698,16 @@ describe("custom command_name interpolation", () => {
   it("parseGoalCycleCommand accepts a custom command name for usage messages", () => {
     assert.deepEqual(parseGoalCycleCommand("edit", "goal"), {
       kind: "invalid",
-      message: "Usage: /goal edit <objective>",
+      message: "Usage: /goal edit <objective> [--implementer <model>] [--reviewer <model>]",
     });
     assert.deepEqual(parseGoalCycleCommand("replace", "gc"), {
       kind: "invalid",
-      message: "Usage: /gc replace <objective>",
+      message: "Usage: /gc replace <objective> [--implementer <model>] [--reviewer <model>]",
     });
     // Defaults remain unchanged for callers that do not pass a name.
     assert.deepEqual(parseGoalCycleCommand("edit"), {
       kind: "invalid",
-      message: "Usage: /goal-cycle edit <objective>",
+      message: "Usage: /goal-cycle edit <objective> [--implementer <model>] [--reviewer <model>]",
     });
   });
 });
@@ -718,6 +864,54 @@ describe("goal-cycle tools", () => {
       server.callTool("set_goal_cycle", { implementers: "not-an-array" }, { sessionID: SESSION }),
       /"implementers" must be an array of strings/,
     );
+  });
+
+  it("draft_goal_cycle_plan saves/edits a draft without approving, and approve approves it", async () => {
+    const server = await boot();
+    await startGoal(server, "Draft plan goal");
+    await server.callTool("set_goal_cycle", { phase: "planning" }, { sessionID: SESSION });
+
+    const draft = await server.callTool(
+      "draft_goal_cycle_plan",
+      { criteria: ["tests pass"], verificationCommands: ["npm test"], summary: "Plan v1" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(draft.content), /Draft plan saved \(1 acceptance criteria, 1 verification commands\)/);
+    assert.match(String(draft.content), /NOT approved yet/);
+    let goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "awaiting_approval");
+    assert.equal(goal?.plan.approved, false);
+    assert.deepEqual(goal?.plan.criteria, ["tests pass"]);
+    assert.deepEqual(goal?.plan.verificationCommands, ["npm test"]);
+    assert.equal(goal?.plan.summary, "Plan v1");
+    assert.equal(goal?.history.at(-1)?.type, "plan_drafted");
+
+    // Edits can update criteria/summary while preserving omitted verification commands.
+    const revised = await server.callTool(
+      "draft_goal_cycle_plan",
+      { criteria: ["tests pass", "typecheck passes"], summary: "Plan v2" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(revised.content), /2 acceptance criteria/);
+    goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "awaiting_approval");
+    assert.equal(goal?.plan.approved, false);
+    assert.deepEqual(goal?.plan.criteria, ["tests pass", "typecheck passes"]);
+    assert.deepEqual(goal?.plan.verificationCommands, ["npm test"]);
+    assert.equal(goal?.plan.summary, "Plan v2");
+
+    await assert.rejects(
+      server.callTool("record_goal_cycle", { summary: "premature", checksPassed: true }, { sessionID: SESSION }),
+      /Plan is not approved yet/,
+    );
+    const approved = await server.callTool(
+      "approve_goal_cycle_plan",
+      { criteria: ["tests pass", "typecheck passes"], verificationCommands: ["npm test"], summary: "Plan v3" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(approved.content), /Plan approved and recorded/);
+    assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+    assert.equal((await server.currentGoal(SESSION))?.plan.approved, true);
   });
 
   it("approve_goal_cycle_plan records the plan and moves to implementing", async () => {
