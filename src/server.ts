@@ -114,6 +114,12 @@ const SETTABLE_PHASES: readonly GoalCyclePhase[] = [
   "reviewing",
 ];
 
+const IMPLEMENTATION_PHASES: readonly GoalCyclePhase[] = ["implementing", "verifying", "reviewing"];
+
+function isImplementationPhase(phase: GoalCyclePhase | undefined): boolean {
+  return phase !== undefined && IMPLEMENTATION_PHASES.includes(phase);
+}
+
 // ---------------------------------------------------------------------------
 // Command parsing
 // ---------------------------------------------------------------------------
@@ -430,13 +436,19 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     await emitUpdated(sessionID, goal);
   }
 
+  function normalizeAgent(agent: unknown): string | undefined {
+    if (typeof agent !== "string") return undefined;
+    const trimmed = agent.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+
   async function resolveAgent(sessionID: string): Promise<string | undefined> {
-    const cached = tracked.get(sessionID)?.agent;
+    const cached = normalizeAgent(tracked.get(sessionID)?.agent);
     if (cached) return cached;
     try {
       const info = (await ctx.session.get({ sessionID })) as unknown;
-      const agent = isRecord(info) ? info.agent : undefined;
-      if (typeof agent === "string" && agent) {
+      const agent = normalizeAgent(isRecord(info) ? info.agent : undefined);
+      if (agent) {
         ensureTracked(sessionID).agent = agent;
         return agent;
       }
@@ -447,9 +459,10 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   }
 
   function isRestrictedAgent(agent: string | undefined): boolean {
-    if (!agent) return false;
+    const normalized = normalizeAgent(agent);
+    if (!normalized) return false;
     if (options.allowGoalExecutionFromPlan) return false;
-    return options.restrictedAgents.includes(agent);
+    return options.restrictedAgents.some((restricted) => restricted.trim() === normalized);
   }
 
   function restrictedAgentMessage(agent: string): string {
@@ -1091,6 +1104,18 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     return String(context.sessionID);
   }
 
+  /** Only a non-empty trimmed string agent identity counts; missing/undefined/empty stays unknown (unrestricted). */
+  function toolAgent(context: ToolContext): string | undefined {
+    return normalizeAgent((context as { agent?: unknown }).agent);
+  }
+
+  function assertToolAgentMayExecute(context: ToolContext): void {
+    const agent = toolAgent(context);
+    if (agent !== undefined && isRestrictedAgent(agent)) {
+      throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
+    }
+  }
+
   const toolRegistration = await ctx.tool.transform((editor) => {
     editor.add({
       name: "get_goal_cycle",
@@ -1176,6 +1201,15 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         const reviewers = optionalStringArray(args, "reviewers", "set_goal_cycle");
         const skipReview = optionalBoolean(args, "skipReview", "set_goal_cycle");
         const phase = optionalEnum(args, "phase", SETTABLE_PHASES, "set_goal_cycle");
+        const agent = toolAgent(context);
+        if (agent !== undefined && isRestrictedAgent(agent)) {
+          const existing = await loadGoal(storage, sessionID);
+          const startingGoal = existing === null && objective !== undefined;
+          const enteringImplementation = existing !== null && isImplementationPhase(phase);
+          if (startingGoal || enteringImplementation) {
+            throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
+          }
+        }
         const goal = await setGoalCycle(storage, {
           sessionID,
           objective,
@@ -1274,6 +1308,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       },
       execute: async (input, context) => {
         const sessionID = toolSession(context);
+        assertToolAgentMayExecute(context);
         const args = requireRecord(input, "approve_goal_cycle_plan");
         const criteria = optionalStringArray(args, "criteria", "approve_goal_cycle_plan");
         if (criteria === undefined) {
@@ -1390,8 +1425,8 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       name: "update_goal_cycle_status",
       description:
         "Pause the goal cycle while waiting on the user or blocked (action pause, default reason awaiting_user), " +
-        "resume a paused/interrupted/limited goal (action resume), and/or update the workflow phase. Resuming is " +
-        "refused from restricted agents such as plan.",
+        "resume a paused/interrupted/limited goal (action resume), and/or update the workflow phase. Resuming and " +
+        "phase updates to implementing/verifying/reviewing are refused from restricted agents such as plan.",
       input: {
         type: "object",
         properties: {
@@ -1424,11 +1459,13 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
             'update_goal_cycle_status requires an "action" ("pause" or "resume") and/or a "phase".',
           );
         }
-        if (action === "resume") {
-          const agent = String(context.agent);
-          if (isRestrictedAgent(agent)) {
-            throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
-          }
+        const agent = toolAgent(context);
+        if (
+          agent !== undefined &&
+          isRestrictedAgent(agent) &&
+          (action === "resume" || isImplementationPhase(phase))
+        ) {
+          throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
         }
         const messages: string[] = [];
         let goal: GoalCycleState | null = null;

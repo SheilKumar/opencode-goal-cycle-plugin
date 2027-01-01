@@ -9,6 +9,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Reject enabling `skipReview` after implementation cycles have been recorded so unresolved review
   findings cannot be bypassed at the exit gate.
+- Enforce restricted-agent checks consistently across goal-cycle tools: `set_goal_cycle` cannot
+  create goals or enter implementation phases, `approve_goal_cycle_plan` cannot approve, and
+  `update_goal_cycle_status` rejects implementation phase updates and safely treats missing agent
+  context as unrestricted instead of the literal string `"undefined"`.
 
 ## [0.4.0] - 2027-01-01
 
