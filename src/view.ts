@@ -2,7 +2,7 @@
  * Pure presentation helpers shared by the server (status/history reports) and
  * the TUI (sidebar block and dialogs).
  */
-import { elapsedMs } from "./state.ts";
+import { elapsedMs, isResumableGoal } from "./state.ts";
 import type {
   GoalCycleArchiveEntry,
   GoalCyclePhase,
@@ -14,6 +14,7 @@ import type {
 export const RECENT_CLOSED_WINDOW_MS = 5 * 60_000;
 
 export const SIDEBAR_DETAIL_MAX_CHARS = 76;
+export const DIALOG_DETAIL_MAX_CHARS = 160;
 
 export function truncateLine(text: string, max: number): string {
   const normalized = text.replace(/\s+/g, " ").trim();
@@ -41,6 +42,25 @@ export function goalStatusBadge(status: GoalCycleStatus): string {
       return "USAGE LIMITED";
     default:
       return status.toUpperCase();
+  }
+}
+
+/** Compact label used by the prompt-footer pill, modelled after the built-in /goal indicator. */
+export function promptStatusLabel(status: GoalCycleStatus): string {
+  switch (status) {
+    case "active":
+      return "goal";
+    case "paused":
+      return "goal paused";
+    case "budgetLimited":
+    case "usageLimited":
+      return "goal limited";
+    case "complete":
+      return "goal met";
+    case "unmet":
+      return "goal unmet";
+    case "cancelled":
+      return "goal cancelled";
   }
 }
 
@@ -92,6 +112,123 @@ export interface SidebarViewModel {
   detailLine: string;
   /** Secondary detail (blocker, evidence, or objective when a stop reason is shown). */
   detailLine2: string | null;
+}
+
+export interface PromptStatusViewModel {
+  goalID: string;
+  status: GoalCycleStatus;
+  color: GoalStatusColor;
+  label: string;
+  progress: string;
+  /** Full single-line text rendered in the prompt footer, e.g. `◎ goal · implementing · cycle 2 · 1m 20s`. */
+  text: string;
+}
+
+/**
+ * Build the compact prompt-footer status pill, or null when the session has no
+ * goal or the goal closed too long ago to keep showing.
+ */
+export function buildPromptStatusView(goal: GoalCycleState | null, now: number): PromptStatusViewModel | null {
+  if (!isGoalVisibleInSidebar(goal, now)) return null;
+  const label = promptStatusLabel(goal.status);
+  const parts: string[] = [];
+  const closed = goal.status === "complete" || goal.status === "unmet" || goal.status === "cancelled";
+  if (!closed) parts.push(goal.phase.replace(/_/g, " "));
+  parts.push(`cycle ${goal.cycle}`);
+  parts.push(formatElapsed(elapsedMs(goal, now)));
+  const progress = parts.join(" · ");
+  return {
+    goalID: goal.id,
+    status: goal.status,
+    color: goalStatusColor(goal.status),
+    label,
+    progress,
+    text: `◎ ${label} · ${progress}`,
+  };
+}
+
+export interface GoalDetailView {
+  goalID: string;
+  status: GoalCycleStatus;
+  color: GoalStatusColor;
+  header: string;
+  statusLine: string;
+  objective: string;
+  lines: string[];
+  canPause: boolean;
+  canResume: boolean;
+  canClear: boolean;
+}
+
+/** Build the detail-dialog view model for a goal. */
+export function buildGoalDetailView(goal: GoalCycleState, now: number): GoalDetailView {
+  const maxTurns = goal.maxAutoTurns === null ? "unlimited" : String(goal.maxAutoTurns);
+  const maxCycles = goal.maxCycles === null ? "unlimited" : String(goal.maxCycles);
+  const lines: string[] = [];
+  lines.push(
+    `Cycle ${goal.cycle} (max ${maxCycles}) · Auto-turns ${goal.autoTurns}/${maxTurns} · ` +
+      `Elapsed ${formatElapsed(elapsedMs(goal, now))}`,
+  );
+  lines.push(`Models: ${formatModelsLine(goal)}`);
+  lines.push(
+    goal.plan.approved
+      ? `Plan: approved · ${goal.plan.criteria.length} acceptance criteria · ${goal.plan.verificationCommands.length} verification command(s)`
+      : "Plan: not approved yet",
+  );
+
+  const latest = goal.cycles.at(-1);
+  if (latest) {
+    const checks = latest.checksPassed ? "checks passed" : "checks failed";
+    const issues = latest.materialIssues === 0 ? "review clean" : `${latest.materialIssues} material issue(s)`;
+    lines.push(
+      truncateLine(`Latest cycle (#${latest.cycle}): ${checks} · ${issues} · ${latest.summary}`, DIALOG_DETAIL_MAX_CHARS),
+    );
+  } else {
+    lines.push("Latest cycle: none recorded yet");
+  }
+
+  switch (goal.status) {
+    case "paused":
+      lines.push(`Stop reason: ${goal.stopReason ?? "paused"}`);
+      break;
+    case "budgetLimited":
+    case "usageLimited":
+      lines.push(`Stop reason: ${goal.stopReason ?? goal.status}`);
+      break;
+    case "complete":
+      lines.push(
+        truncateLine(`Evidence: ${goal.completionEvidence ?? latest?.summary ?? "exit gate passed"}`, DIALOG_DETAIL_MAX_CHARS),
+      );
+      break;
+    case "unmet":
+      lines.push(truncateLine(`Blocker: ${goal.blocker ?? "blocker not recorded"}`, DIALOG_DETAIL_MAX_CHARS));
+      break;
+    case "cancelled":
+      lines.push(`Stop reason: ${goal.stopReason ?? "stopped"}`);
+      break;
+    default:
+      if (latest && !latest.checksPassed) {
+        lines.push(
+          `Checks failing${latest.blockers.length > 0 ? ` · ${latest.blockers.length} blocker(s)` : ""}`,
+        );
+      } else if (latest && latest.materialIssues > 0) {
+        lines.push(`${latest.materialIssues} material issue(s) open`);
+      }
+      break;
+  }
+
+  return {
+    goalID: goal.id,
+    status: goal.status,
+    color: goalStatusColor(goal.status),
+    header: `Goal Cycle · ${goalStatusBadge(goal.status)}`,
+    statusLine: `Status: ${goal.status} · Phase: ${goal.phase.replace(/_/g, " ")}`,
+    objective: truncateLine(goal.objective, 400),
+    lines,
+    canPause: goal.status === "active",
+    canResume: goal.status !== "active" && isResumableGoal(goal),
+    canClear: true,
+  };
 }
 
 export function formatModelsLine(goal: GoalCycleState): string {
