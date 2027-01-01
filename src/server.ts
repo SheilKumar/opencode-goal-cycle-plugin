@@ -27,6 +27,8 @@ import {
   isClosedStatus,
   isContinuablePhase,
   isExitGateMet,
+  isResumableGoal,
+  isTerminalPhase,
   loadGoal,
   loadSessionState,
   pauseGoalCycle,
@@ -1467,6 +1469,54 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
         ) {
           throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
         }
+        // Validate the complete action+phase request against persisted state before any
+        // mutation, timer cancellation, or RPC event so a rejected combination is atomic.
+        // (Concurrent writers between this load and the state mutations are future PR scope.)
+        const existing = await loadGoal(storage, sessionID);
+        if (!existing) {
+          throw new GoalCycleError(
+            "not_found",
+            action === undefined
+              ? `No goal cycle exists for this session. Start one with /${options.commandName} <objective> or pass an objective.`
+              : "No goal cycle exists for this session.",
+          );
+        }
+        let effectiveStatus = existing.status;
+        if (action === "resume") {
+          if (existing.status !== "active") {
+            if (!isResumableGoal(existing)) {
+              throw new GoalCycleError(
+                "closed",
+                `Goal cycle is already ${existing.status}${existing.stopReason ? ` (${existing.stopReason})` : ""} ` +
+                  `and cannot be resumed. Start a new goal with /${options.commandName} <objective>.`,
+              );
+            }
+            effectiveStatus = "active";
+          }
+        } else if (action === "pause" && !isClosedStatus(existing.status)) {
+          effectiveStatus = "paused";
+        }
+        if (phase !== undefined) {
+          if (isClosedStatus(effectiveStatus)) {
+            throw new GoalCycleError(
+              "closed",
+              `Goal cycle is already ${effectiveStatus}; start a new goal with /${options.commandName} replace <objective> or clear it first.`,
+            );
+          }
+          if (isTerminalPhase(phase)) {
+            throw new GoalCycleError(
+              "invalid",
+              `Phase "${String(phase)}" cannot be set directly; use complete_goal_cycle or stop_goal_cycle to close the goal.`,
+            );
+          }
+          if (isImplementationPhase(phase) && !existing.plan.approved) {
+            throw new GoalCycleError(
+              "invalid",
+              `Cannot move to phase "${phase}" before the plan is approved. Call approve_goal_cycle_plan first.`,
+            );
+          }
+        }
+
         const messages: string[] = [];
         let goal: GoalCycleState | null = null;
         if (action === "pause") {
@@ -1476,11 +1526,11 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
             options,
             now: clock(),
           });
-          cancelTimer(sessionID);
           goal = result.goal;
           if (!goal) {
             throw new GoalCycleError("not_found", "No goal cycle exists for this session.");
           }
+          cancelTimer(sessionID);
           messages.push(
             result.changed
               ? `Goal paused (reason: ${goal.stopReason}). Wait for the user's direction before resuming.`
