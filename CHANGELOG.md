@@ -7,6 +7,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- Archive open goals cleared with `clear_goal_cycle` / `/goal-cycle clear` as closed `cancelled` goals
+  (`closedAt` set, `stopReason: "cleared"`, `cleared` history event) instead of leaving an active
+  record in goal-cycle history; already-closed goals keep their final status, phase, stop reason,
+  `closedAt`, and history.
 - Reject enabling `skipReview` after implementation cycles have been recorded so unresolved review
   findings cannot be bypassed at the exit gate.
 - Enforce restricted-agent checks consistently across goal-cycle tools: `set_goal_cycle` cannot

@@ -1212,6 +1212,17 @@ export async function clearGoalCycle(storage: StorageLike, input: ClearGoalCycle
   const now = input.now ?? Date.now();
   const goal = await loadGoal(storage, input.sessionID);
   if (!goal) return { cleared: false, archived: false };
+  // Archive open goals as closed so history never shows an active record for a cleared cycle.
+  // Already-closed goals keep their final status, phase, stopReason, closedAt, and history.
+  if (!isClosedStatus(goal.status)) {
+    goal.phase = "cancelled";
+    transitionGoalStatus(goal, "cancelled", {
+      stopReason: "cleared",
+      type: "cleared",
+      detail: "Goal cycle cleared",
+      now,
+    });
+  }
   await archiveGoal(storage, input.sessionID, goal, "cleared", now);
   await storage.remove(goalStorageKey(input.sessionID));
   return { cleared: true, archived: true };

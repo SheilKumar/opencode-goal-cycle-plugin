@@ -615,6 +615,11 @@ describe("/goal-cycle command", () => {
       const archive = await loadArchive(fresh.mock.storage, SESSION);
       assert.equal(archive.length, 1);
       assert.equal(archive[0]?.reason, "cleared");
+      assert.equal(archive[0]?.goal.status, "cancelled");
+      assert.equal(archive[0]?.goal.phase, "cancelled");
+      assert.equal(archive[0]?.goal.stopReason, "cleared");
+      assert.equal(typeof archive[0]?.goal.closedAt, "number");
+      assert.equal(archive[0]?.goal.history.at(-1)?.type, "cleared");
       assert.equal(fresh.instructionsText(SESSION), undefined);
       assert.match(lastPrompt(fresh).text, /archived and cleared/);
       const removes = fresh.mock.instructionCalls.filter((call) => call.op === "remove");
@@ -623,6 +628,13 @@ describe("/goal-cycle command", () => {
     }
     await server.callCommand("goal-cycle", { sessionID: SESSION, text: "clear" });
     assert.match(lastPrompt(server).text, /archived and cleared/);
+    const clearedArchive = await loadArchive(server.mock.storage, SESSION);
+    assert.equal(clearedArchive.length, 1);
+    assert.equal(clearedArchive[0]?.reason, "cleared");
+    assert.equal(clearedArchive[0]?.goal.status, "cancelled");
+    assert.equal(clearedArchive[0]?.goal.phase, "cancelled");
+    assert.equal(clearedArchive[0]?.goal.stopReason, "cleared");
+    assert.equal(typeof clearedArchive[0]?.goal.closedAt, "number");
   });
 
   it("bare status and history report the current and archived goals", async () => {
@@ -1594,6 +1606,21 @@ describe("goal-cycle tools", () => {
     assert.equal((await loadArchive(server.mock.storage, SESSION)).length, 1);
     const clearedAgain = await server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
     assert.match(String(clearedAgain.content), /nothing to clear/);
+
+    // Clearing an active (open) goal archives it as cancelled/closed with a cleared event.
+    await startGoal(server, "Active goal to clear");
+    const clearedActive = await server.callTool("clear_goal_cycle", {}, { sessionID: SESSION });
+    assert.match(String(clearedActive.content), /archived and cleared/);
+    assert.equal(await server.currentGoal(SESSION), null);
+    const archive = await loadArchive(server.mock.storage, SESSION);
+    assert.equal(archive.length, 2);
+    assert.equal(archive[0]?.reason, "cleared");
+    assert.equal(archive[0]?.goal.objective, "Active goal to clear");
+    assert.equal(archive[0]?.goal.status, "cancelled");
+    assert.equal(archive[0]?.goal.phase, "cancelled");
+    assert.equal(archive[0]?.goal.stopReason, "cleared");
+    assert.equal(typeof archive[0]?.goal.closedAt, "number");
+    assert.equal(archive[0]?.goal.history.at(-1)?.type, "cleared");
   });
 
   it("get_goal_cycle reflects recorded cycles and plan criteria", async () => {

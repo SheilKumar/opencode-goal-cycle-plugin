@@ -84,11 +84,11 @@ TUI.
 | `/goal-cycle replace <objective> [flags]` | Archive/cancel the current goal and start a new one. |
 | `/goal-cycle models [flags]` | Update the implementer/reviewer model selection without changing the objective or approved plan. |
 | `/goal-cycle plan` | Show the persisted draft or approved plan (summary, acceptance criteria, verification commands). |
-| `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). |
+| `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). Cleared open goals are archived as closed (`cancelled` / `phase: "cancelled"`, `stopReason: "cleared"`, `closedAt` set, with a `cleared` history event); already-closed goals keep their final status, phase, stop reason, `closedAt`, and history. |
 | `/goal-cycle pause` | Pause the goal immediately (`stopReason: "user_paused"`). |
 | `/goal-cycle resume` | Resume a paused, interrupted, or limited goal and send a continuation prompt. Refuses goals closed as `complete`, `unmet`, or stopped. |
 | `/goal-cycle stop` / `cancel` | Cancel the goal terminally (`status: "cancelled"`). |
-| `/goal-cycle clear` / `off` / `reset` / `none` | Archive the goal, clear active state, and remove the session instruction entry. |
+| `/goal-cycle clear` / `off` / `reset` / `none` | Close any open goal as `cancelled` with `stopReason: "cleared"` (already-closed goals keep their final status), archive it, clear active state, and remove the session instruction entry. |
 | `/goal-cycle help` | Show the command reference. |
 
 The first word of the argument text selects a subcommand. To start a goal whose first word is a
@@ -140,7 +140,7 @@ the fact. Disabling `skipReview` is always allowed.
 | `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming and phase updates to `implementing`/`verifying`/`reviewing` from a restricted agent (`plan`) are refused unless `allow_goal_execution_from_plan` is true; pause and pre-approval phase changes remain allowed. The complete action+phase combination is validated before any state change, timer cancellation, or `updated` event, so invalid combinations (for example resume + `implementing` without an approved plan) are rejected atomically. |
 | `complete_goal_cycle` | Close the goal: `status: "complete"` with `evidence` (exit gate enforced) or `status: "unmet"` with a `blocker`. |
 | `stop_goal_cycle` | Cancel the goal terminally. |
-| `clear_goal_cycle` | Archive and clear the active goal. |
+| `clear_goal_cycle` | Archive and clear the active goal. Open goals are closed as `cancelled` (`stopReason: "cleared"`, `closedAt` and a `cleared` history event recorded) before archiving; already-closed goals are archived with their final status unchanged. |
 
 ### Agents
 
