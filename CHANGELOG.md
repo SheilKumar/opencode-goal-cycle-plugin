@@ -11,6 +11,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
   shared-storage writers remain last-writer-wins because `StorageDomain` has no conditional
   write/transaction primitive (no unsafe storage-based pseudo-lock is added).
 
+### Fixed
+- Take read-only goal/archive snapshots under the per-session keyed lock (RPC `get`/`history`,
+  `/goal-cycle` `status`/`plan`/`history` commands, and `get_goal_cycle`/`get_goal_cycle_history`
+  tools) so concurrent reads never observe intermediate clear/start archive pairs (such as a goal
+  appearing as both current and archived, or a missing/torn pair).
+
 ## [1.0.0] - 2027-01-01
 
 ### Breaking changes

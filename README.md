@@ -219,8 +219,11 @@ response tells the coordinator to ask the user how to proceed.
 - `session.deleted` clears timers and all storage keys for the session.
 - Per-session goal/archive mutations (tools, commands, RPC, events, idle/continuation) are
   serialized by a keyed async lock around each load-modify-save and its `updated` publish, so
-  concurrent writers within one server plugin instance cannot lose updates. The lock releases on
-  errors, does not block other sessions, and is never held across external
+  concurrent writers within one server plugin instance cannot lose updates. Read-only snapshots
+  (RPC `get`/`history`, `/goal-cycle` `status`/`plan`/`history` commands, and
+  `get_goal_cycle`/`get_goal_cycle_history` tools) are taken under the same per-session lock, so
+  they observe a consistent before-or-after goal/archive state and never a torn intermediate pair.
+  The lock releases on errors, does not block other sessions, and is never held across external
   `ctx.session.prompt`/`synthetic` sends. Event handlers are dispatched concurrently across
   sessions while preserving per-session event order, and idle/continuation handlers re-check
   busy/retry state under the lock before mutating.
@@ -228,7 +231,8 @@ response tells the coordinator to ask the user how to proceed.
 ### Concurrency scope
 
 The per-session keyed async lock is in-memory and serializes goal/archive read-modify-write
-mutations and their `updated` publish within a single server plugin instance (process). It does not
+mutations, their `updated` publish, and read-only snapshots within a single server plugin instance
+(process). It does not
 coordinate separate lock instances or separate server processes: `ctx.storage` (`StorageDomain`)
 provides only `get`, `set`, `remove`, and `scan` — no conditional write, compare-and-swap, or
 transaction primitive — so there is no safe way for the plugin to coordinate multiple server
