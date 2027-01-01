@@ -6,7 +6,7 @@
  * implement → verify → review → fix → final summary), updated so the
  * coordinator records every step through the plugin's structured tools.
  */
-import { isExitGateMet } from "./state.ts";
+import { isExitGateMet, type ContinuationWrapUp } from "./state.ts";
 import type { GoalCycleState } from "./types.ts";
 
 /** Key of the `ctx.session.instructions.entry` record kept in sync with goal state. */
@@ -333,7 +333,7 @@ export function formatContinuationPrompt(goal: GoalCycleState): string {
   return lines.join("\n");
 }
 
-export type WrapUpKind = "budget" | "stuck" | "no_progress" | "usage_limit" | "continuation_failed";
+export type WrapUpKind = ContinuationWrapUp;
 
 /** Prompt sent when the plugin stops auto-continuation because of a budget or guardrail. */
 export function formatWrapUpPrompt(goal: GoalCycleState, kind: WrapUpKind, commandName = "goal-cycle"): string {
@@ -349,19 +349,12 @@ export function formatWrapUpPrompt(goal: GoalCycleState, kind: WrapUpKind, comma
         "Do not call `complete_goal_cycle` unless the exit gate is actually satisfied.",
       );
       break;
-    case "usage_limit":
-      lines.push(
-        "The session hit a usage or rate limit, so automatic continuation stopped.",
-        `Tell the user briefly what was completed and what remains. They can resume the goal with \`${resumeCommand}\` once limits reset.`,
-      );
-      break;
     case "continuation_failed":
       lines.push(
         "The plugin could not deliver automatic continuation prompts, so it stopped retrying.",
         `Tell the user to continue manually with \`${resumeCommand}\`.`,
       );
       break;
-    case "stuck":
     case "no_progress":
     default:
       lines.push(

@@ -36,9 +36,10 @@ import {
   shouldHaveInstructions,
   transitionGoalStatus,
   validateObjective,
+  type ContinuationWrapUp,
   type StorageLike,
 } from "../src/state.ts";
-import { formatContinuationPrompt } from "../src/prompts.ts";
+import { formatContinuationPrompt, formatWrapUpPrompt, type WrapUpKind } from "../src/prompts.ts";
 import {
   DEFAULT_GOAL_CYCLE_OPTIONS,
   GoalCycleError,
@@ -1671,6 +1672,69 @@ describe("formatContinuationPrompt", () => {
     assert.match(reviewingPrompt, /Next step: Launch a fresh `reviewer` subagent session/);
     assert.match(reviewingPrompt, /keep cycling until the exit gate passes/);
     assert.equal(isExitGateMet({ ...goal, phase: "reviewing", cycle: 1, cycles: recorded.cycles }), false);
+  });
+});
+
+describe("formatWrapUpPrompt", () => {
+  type WrapUpKindMatchesRuntime =
+    WrapUpKind extends ContinuationWrapUp
+      ? ContinuationWrapUp extends WrapUpKind
+        ? true
+        : false
+      : false;
+  const wrapUpKindMatchesRuntime: WrapUpKindMatchesRuntime = true;
+
+  it("keeps WrapUpKind aligned with every runtime ContinuationWrapUp value", () => {
+    assert.equal(wrapUpKindMatchesRuntime, true);
+  });
+
+  it("formats the budget wrap-up guidance for budget-limited pauses", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, status: "budgetLimited", stopReason: "max_auto_turns" }, "budget");
+    assert.match(prompt, /\[goal-cycle\] The goal cycle for goal goal-1 was paused automatically/);
+    assert.match(prompt, /Reason: max_auto_turns \(implementing, cycle 0\)\./);
+    assert.match(prompt, /The goal-cycle budget is exhausted\. Do not start new cycles\./);
+    assert.match(prompt, /completed cycles, files changed, verification status, and remaining work/);
+    assert.match(prompt, /`\/goal-cycle resume` \(which resets the auto-turn and duration budgets\)/);
+    assert.match(prompt, /Do not call `complete_goal_cycle` unless the exit gate is actually satisfied\./);
+    assert.doesNotMatch(prompt, /Continuing automatically is not converging/);
+    assert.doesNotMatch(prompt, /could not deliver automatic continuation prompts/);
+  });
+
+  it("formats the no_progress wrap-up guidance", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, status: "paused", stopReason: "no_progress" }, "no_progress");
+    assert.match(prompt, /Reason: no_progress \(implementing, cycle 0\)\./);
+    assert.match(prompt, /Continuing automatically is not converging\. Do not start another cycle\./);
+    assert.match(prompt, /Explain the repeating blocker or failure, what was tried/);
+    assert.match(prompt, /`update_goal_cycle_status` \(action `resume`\) or `\/goal-cycle resume`/);
+    assert.doesNotMatch(prompt, /budget is exhausted/);
+    assert.doesNotMatch(prompt, /could not deliver automatic continuation prompts/);
+  });
+
+  it("formats the continuation_failed wrap-up guidance", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt(
+      { ...goal, status: "paused", stopReason: "continuation_failed" },
+      "continuation_failed",
+    );
+    assert.match(prompt, /Reason: continuation_failed \(implementing, cycle 0\)\./);
+    assert.match(prompt, /The plugin could not deliver automatic continuation prompts, so it stopped retrying\./);
+    assert.match(prompt, /Tell the user to continue manually with `\/goal-cycle resume`\./);
+    assert.doesNotMatch(prompt, /budget is exhausted/);
+    assert.doesNotMatch(prompt, /not converging/);
+  });
+
+  it("interpolates a custom command name and falls back to the kind when stopReason is unset", async () => {
+    const storage = new MemoryStorage();
+    const { goal } = await createApprovedGoal(storage);
+    const prompt = formatWrapUpPrompt({ ...goal, stopReason: null }, "no_progress", "goal");
+    assert.match(prompt, /Reason: no_progress/);
+    assert.match(prompt, /`\/goal resume`/);
+    assert.doesNotMatch(prompt, /\/goal-cycle/);
   });
 });
 
