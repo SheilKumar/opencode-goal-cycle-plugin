@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "goal-cycle"
 name = "Goal Cycle"
-version = "1.0.0"
+version = "1.0.1"
 contract = "1.22"
 description = "Shows the session's goal-cycle status above the composer, with progress and pause, resume, and clear controls"
 capabilities = ["server-rpc"]

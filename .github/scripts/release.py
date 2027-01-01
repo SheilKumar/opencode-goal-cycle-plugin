@@ -3,7 +3,7 @@
 
 Subcommands:
   plan                              Decide whether a release is needed and which version to use.
-  prepare VERSION PREVIOUS_TAG      Bump package.json/package-lock.json and add a CHANGELOG section.
+  prepare VERSION PREVIOUS_TAG      Bump package.json/package-lock.json/gui/plugin.toml and add a CHANGELOG section.
 """
 
 import argparse
@@ -75,6 +75,14 @@ def set_package_version(version):
         if isinstance(packages, dict) and isinstance(packages.get(""), dict):
             packages[""]["version"] = version
         write_json(lock_path, lock)
+
+    plugin_path = ROOT / "gui" / "plugin.toml"
+    if plugin_path.exists():
+        text = plugin_path.read_text()
+        updated, count = re.subn(r'(?m)^version\s*=\s*"[^"]*"', f'version = "{version}"', text)
+        if count != 1:
+            fail("gui/plugin.toml must contain exactly one version line")
+        plugin_path.write_text(updated)
 
 
 def last_tag():
@@ -273,7 +281,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("plan", help="print release decision as key=value lines")
-    prep = sub.add_parser("prepare", help="bump package.json, package-lock.json, and CHANGELOG.md")
+    prep = sub.add_parser("prepare", help="bump package.json, package-lock.json, gui/plugin.toml, and CHANGELOG.md")
     prep.add_argument("version")
     prep.add_argument("previous", nargs="?", default="")
     args = parser.parse_args()

@@ -278,6 +278,9 @@ pill above the session input, modelled after the built-in `/goal` pill:
   blocker / evidence, plus **Pause**, **Resume**, and **Clear**/**Dismiss** actions.
 - It calls the `goal-cycle` RPC (`get`, `pause`, `resume`, `clear`) and listens to the
   `rpc.goal-cycle.updated` event, and declares only the `server-rpc` capability.
+- The Desktop GUI loader evaluates `gui/init.js` as a standalone script without local relative
+  module resolution, so `gui/init.js` embeds the pure formatting helpers; the GUI/TUI parity tests
+  keep those helpers in sync with `gui/shared.cjs` (used by the server/TUI modules).
 
 OpenCode Desktop asks for plugin approval the first time a GUI plugin (or a changed version) is
 loaded. The pill appears automatically on the next load after enabling the plugin.
@@ -348,10 +351,11 @@ python3 -m py_compile .github/scripts/release.py
   command palette entries.
 - `gui/plugin.toml`, `gui/init.js` — OpenCode Desktop GUI plugin: composer pill and detail
   popover backed by the `goal-cycle` RPC.
-- `gui/shared.cjs` — dependency-free pure formatting helpers shared by the Desktop GUI
-  (`gui/init.js`), the state machine (`src/state.ts`), and the TUI/shared view layer
-  (`src/view.ts`): elapsed time, truncation, closed-status detection, status badge/progress,
-  dialog detail length, and models/plan/latest-cycle lines.
+- `gui/shared.cjs` — dependency-free pure formatting helpers shared by the state machine
+  (`src/state.ts`) and the TUI/shared view layer (`src/view.ts`): elapsed time, truncation,
+  closed-status detection, status badge/progress, dialog detail length, and models/plan/latest-cycle
+  lines. `gui/init.js` embeds the same pure helpers because the Desktop GUI loader evaluates it as
+  a standalone script; parity tests keep the two copies in sync.
 
 `npm test` runs the TypeScript tests directly with Node's native type stripping and
 `node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.

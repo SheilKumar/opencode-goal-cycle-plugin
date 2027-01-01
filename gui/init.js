@@ -1,10 +1,14 @@
 // OpenCode Desktop GUI part for the goal-cycle plugin: a composer pill above the
 // session input (like the built-in /goal indicator) with live status/progress and
 // a popover containing details plus Pause, Resume and Clear controls.
+//
+// The Desktop GUI loader evaluates this file as a standalone script and does not
+// resolve relative `require("./...")` modules, so the pure formatting helpers
+// below mirror `gui/shared.cjs` (which is consumed by the server/TUI modules).
+// The GUI/TUI parity tests enforce that the duplicated implementations stay in sync.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
-const shared = require("./shared.cjs");
 
 const STATUSES = ["active", "paused", "budgetLimited", "usageLimited", "complete", "unmet", "cancelled"];
 
@@ -59,6 +63,74 @@ function elapsedMs(goal) {
   return Math.max(0, (goal.closedAt !== null ? goal.closedAt : Date.now()) - goal.activeSince);
 }
 
+const DIALOG_DETAIL_MAX_CHARS = 160;
+
+function isClosedStatus(status) {
+  return status === "complete" || status === "unmet" || status === "cancelled";
+}
+
+function formatElapsed(ms) {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const seconds = totalSeconds % 60;
+  const totalMinutes = Math.floor(totalSeconds / 60);
+  const minutes = totalMinutes % 60;
+  const hours = Math.floor(totalMinutes / 60);
+  if (hours > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  if (totalMinutes > 0) return `${totalMinutes}m ${String(seconds).padStart(2, "0")}s`;
+  return `${seconds}s`;
+}
+
+function truncateLine(text, max) {
+  const normalized = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (normalized.length <= max) return normalized;
+  return `${normalized.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
+}
+
+function goalStatusBadge(status) {
+  switch (status) {
+    case "budgetLimited":
+      return "BUDGET LIMITED";
+    case "usageLimited":
+      return "USAGE LIMITED";
+    default:
+      return String(status).toUpperCase();
+  }
+}
+
+function formatProgress(status, phase, cycle) {
+  if (isClosedStatus(status)) return `cycle ${cycle}`;
+  return `${String(phase ?? "").replace(/_/g, " ")} · cycle ${cycle}`;
+}
+
+function formatModelsLine(goal) {
+  const models = goal.models;
+  const implementers = models.implementers.length > 0 ? models.implementers.join(", ") : "(unset)";
+  const reviewers = models.skipReview
+    ? "skipped"
+    : models.reviewers.length > 0
+      ? models.reviewers.join(", ")
+      : "(unset)";
+  return `Impl: ${implementers} · Rev: ${reviewers}`;
+}
+
+function formatPlanLine(goal) {
+  const plan = goal.plan;
+  const counts = `${plan.criteria.length} acceptance criteria · ${plan.verificationCommands.length} verification command(s)`;
+  if (plan.approved) return `Plan: approved · ${counts}`;
+  if (plan.criteria.length > 0) return `Plan: draft awaiting approval · ${counts}`;
+  return "Plan: not drafted yet";
+}
+
+function formatLatestCycleLine(goal, maxChars) {
+  const latest = goal.cycles.length > 0 ? goal.cycles[goal.cycles.length - 1] : null;
+  if (!latest) return "Latest cycle: none recorded yet";
+  const checks = latest.checksPassed ? "checks passed" : "checks failed";
+  const issues = latest.materialIssues === 0 ? "review clean" : `${latest.materialIssues} material issue(s)`;
+  const base = `Latest cycle (#${latest.cycle}): ${checks} · ${issues}`;
+  const summary = String(latest.summary ?? "").trim();
+  return truncateLine(summary ? `${base} · ${summary}` : base, maxChars);
+}
+
 function promptLabel(status) {
   switch (status) {
     case "paused":
@@ -79,7 +151,7 @@ function promptLabel(status) {
 
 function pillView(goal) {
   if (!goal) return null;
-  const progress = shared.formatProgress(goal.status, goal.phase, goal.cycle);
+  const progress = formatProgress(goal.status, goal.phase, goal.cycle);
   const base = promptLabel(goal.status);
   const status = goal.status;
   if (status === "complete") {
@@ -99,30 +171,30 @@ function pillView(goal) {
 
 function detailLines(goal) {
   const maxTurns = goal.maxAutoTurns === null ? "unlimited" : String(goal.maxAutoTurns);
-  const maxDetail = shared.DIALOG_DETAIL_MAX_CHARS;
+  const maxDetail = DIALOG_DETAIL_MAX_CHARS;
   const lines = [];
   lines.push(
-    `Cycle ${goal.cycle} · Auto-turns ${goal.autoTurns}/${maxTurns} · Elapsed ${shared.formatElapsed(elapsedMs(goal))}`,
+    `Cycle ${goal.cycle} · Auto-turns ${goal.autoTurns}/${maxTurns} · Elapsed ${formatElapsed(elapsedMs(goal))}`,
   );
-  lines.push(`Models: ${shared.formatModelsLine(goal)}`);
-  lines.push(shared.formatPlanLine(goal));
-  lines.push(shared.formatLatestCycleLine(goal, maxDetail));
+  lines.push(`Models: ${formatModelsLine(goal)}`);
+  lines.push(formatPlanLine(goal));
+  lines.push(formatLatestCycleLine(goal, maxDetail));
   if (goal.status === "paused" || goal.status === "budgetLimited" || goal.status === "usageLimited" || goal.status === "cancelled") {
     lines.push(`Stop reason: ${goal.stopReason || goal.status}`);
   }
   if (goal.status === "unmet" && goal.blocker) {
-    lines.push(shared.truncateLine(`Blocker: ${goal.blocker}`, maxDetail));
+    lines.push(truncateLine(`Blocker: ${goal.blocker}`, maxDetail));
   }
   if (goal.status === "complete" && goal.completionEvidence) {
-    lines.push(shared.truncateLine(`Evidence: ${goal.completionEvidence}`, maxDetail));
+    lines.push(truncateLine(`Evidence: ${goal.completionEvidence}`, maxDetail));
   }
   return lines;
 }
 
 function statusText(goal) {
-  const label = shared.goalStatusBadge(goal.status);
-  const progress = shared.formatProgress(goal.status, goal.phase, goal.cycle);
-  return `${label} · ${progress} · ${shared.formatElapsed(elapsedMs(goal))}`;
+  const label = goalStatusBadge(goal.status);
+  const progress = formatProgress(goal.status, goal.phase, goal.cycle);
+  return `${label} · ${progress} · ${formatElapsed(elapsedMs(goal))}`;
 }
 
 function statusColor(goal) {
@@ -136,7 +208,7 @@ function statusColor(goal) {
 
 function isResumable(goal) {
   if (goal.status === "active") return false;
-  if (shared.isClosedStatus(goal.status)) {
+  if (isClosedStatus(goal.status)) {
     return goal.status === "cancelled" && goal.stopReason === "interrupted";
   }
   return true;
