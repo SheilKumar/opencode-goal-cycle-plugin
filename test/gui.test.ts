@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
+import {
+  DIALOG_DETAIL_MAX_CHARS,
+  buildGoalDetailView,
+  buildPromptStatusView,
+  buildSidebarView,
+  formatElapsed,
+  formatModelsLine,
+  goalStatusBadge,
+  truncateLine,
+} from "../src/view.ts";
+import type { GoalCycleState, GoalCycleStatus } from "../src/types.ts";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SESSION = "ses_gui_goal";
+const sharedRequire = createRequire(path.join(ROOT, "gui/init.js"));
 
 interface GuiNode {
   kind: string;
@@ -101,6 +114,7 @@ function loadGui() {
     (name: string) => {
       if (name === "@opencode/plugin") return plugin;
       if (name === "@opencode/ui") return ui;
+      if (name === "./shared.cjs") return sharedRequire("./shared.cjs");
       throw new Error(`unexpected require: ${name}`);
     },
     module,
@@ -431,6 +445,365 @@ describe("Desktop GUI plugin", () => {
         .map((node) => node.props.text as string);
       const statusLine = texts.find((text) => text.includes(" · implementing · cycle 2 · "));
       assert.ok(statusLine, `expected status line with phase for ${status}`);
+    }
+  });
+});
+
+interface SharedFormattingModule {
+  DIALOG_DETAIL_MAX_CHARS: number;
+  isClosedStatus(status: GoalCycleStatus): boolean;
+  formatElapsed(ms: number): string;
+  truncateLine(text: string, max: number): string;
+  goalStatusBadge(status: GoalCycleStatus): string;
+  formatProgress(status: GoalCycleStatus, phase: string, cycle: number): string;
+  formatModelsLine(goal: GoalCycleState): string;
+  formatPlanLine(goal: GoalCycleState): string;
+  formatLatestCycleLine(goal: GoalCycleState, maxChars: number): string;
+}
+
+const sharedFormatting = sharedRequire("./shared.cjs") as SharedFormattingModule;
+
+const PARITY_NOW = 1_700_000_000_000;
+
+function parityGoal(
+  status: GoalCycleStatus,
+  phase: GoalCycleState["phase"],
+  overrides: Partial<GoalCycleState> = {},
+): GoalCycleState {
+  const closed = status === "complete" || status === "unmet" || status === "cancelled";
+  return {
+    id: "goal-parity-1",
+    sessionID: SESSION,
+    objective: "Ship the shared formatting module",
+    status,
+    phase,
+    models: {
+      implementers: ["anthropic/claude-sonnet-5-5"],
+      reviewers: ["openai/gpt-6"],
+      skipReview: false,
+    },
+    plan: {
+      approved: true,
+      approvedAt: PARITY_NOW - 200_000,
+      criteria: ["tests pass", "GUI and TUI agree"],
+      verificationCommands: ["npm test", "npm run typecheck"],
+      summary: "Shared helper plan",
+    },
+    implementerSessions: {},
+    cycle: 2,
+    cycles: [
+      {
+        cycle: 2,
+        summary: "Fixed review findings",
+        checksPassed: true,
+        verificationSummary: "npm test passed",
+        materialIssues: 0,
+        blockers: [],
+        timestamp: PARITY_NOW - 30_000,
+      },
+    ],
+    autoTurns: 3,
+    maxAutoTurns: 25,
+    maxCycles: null,
+    maxDurationSeconds: null,
+    noProgressTurns: 0,
+    maxNoProgressTurns: 2,
+    continuationFailures: 0,
+    maxPromptFailures: 3,
+    stopReason: null,
+    completionEvidence: status === "complete" ? "All verification passed" : null,
+    blocker: status === "unmet" ? "Missing access" : null,
+    stuckDetected: false,
+    createdAt: PARITY_NOW - 300_000,
+    updatedAt: PARITY_NOW - 10_000,
+    closedAt: closed ? PARITY_NOW - 10_000 : null,
+    activeSince: PARITY_NOW - 80_000,
+    lastContinuationAt: null,
+    lastStatus: null,
+    history: [],
+    ...overrides,
+  };
+}
+
+describe("Desktop GUI / TUI shared formatting parity", () => {
+  it("shared helpers match TUI view helpers on pure formatting branches", () => {
+    assert.equal(DIALOG_DETAIL_MAX_CHARS, sharedFormatting.DIALOG_DETAIL_MAX_CHARS);
+    assert.equal(formatElapsed(65_000), sharedFormatting.formatElapsed(65_000));
+    assert.equal(truncateLine("  a   b  ", 10), sharedFormatting.truncateLine("  a   b  ", 10));
+    assert.equal(truncateLine("abcdefghijklmnopqrstuvwxyz", 10), sharedFormatting.truncateLine("abcdefghijklmnopqrstuvwxyz", 10));
+
+    for (const status of [
+      "active",
+      "paused",
+      "budgetLimited",
+      "usageLimited",
+      "complete",
+      "unmet",
+      "cancelled",
+    ] as const) {
+      assert.equal(goalStatusBadge(status), sharedFormatting.goalStatusBadge(status));
+      assert.equal(
+        sharedFormatting.isClosedStatus(status),
+        status === "complete" || status === "unmet" || status === "cancelled",
+      );
+    }
+
+    const goal = parityGoal("active", "implementing");
+    assert.equal(formatModelsLine(goal), sharedFormatting.formatModelsLine(goal));
+
+    const withSkippedReview = parityGoal("active", "implementing", {
+      models: { implementers: [], reviewers: ["openai/gpt-6"], skipReview: true },
+      plan: { approved: false, approvedAt: null, criteria: [], verificationCommands: [], summary: null },
+      cycles: [],
+    });
+    assert.equal(formatModelsLine(withSkippedReview), sharedFormatting.formatModelsLine(withSkippedReview));
+    assert.equal(formatModelsLine(withSkippedReview), "Impl: (unset) · Rev: skipped");
+    const detail = buildGoalDetailView(withSkippedReview, PARITY_NOW);
+    assert.ok(detail.lines.includes("Models: Impl: (unset) · Rev: skipped"));
+    assert.ok(detail.lines.includes(sharedFormatting.formatPlanLine(withSkippedReview)));
+    assert.ok(detail.lines.includes("Plan: not drafted yet"));
+    assert.ok(detail.lines.includes(sharedFormatting.formatLatestCycleLine(withSkippedReview, DIALOG_DETAIL_MAX_CHARS)));
+    assert.ok(detail.lines.includes("Latest cycle: none recorded yet"));
+
+    const draft = parityGoal("active", "planning", {
+      plan: {
+        approved: false,
+        approvedAt: null,
+        criteria: ["tests pass"],
+        verificationCommands: ["npm test"],
+        summary: null,
+      },
+    });
+    assert.match(sharedFormatting.formatPlanLine(draft), /^Plan: draft awaiting approval · 1 acceptance criteria · 1 verification command\(s\)$/);
+
+    for (const summary of ["", "   ", "\n\t"]) {
+      const emptySummary = parityGoal("active", "implementing", {
+        cycles: [
+          {
+            ...parityGoal("active", "implementing").cycles[0]!,
+            summary,
+          },
+        ],
+      });
+      const expected = "Latest cycle (#2): checks passed · review clean";
+      assert.equal(
+        sharedFormatting.formatLatestCycleLine(emptySummary, DIALOG_DETAIL_MAX_CHARS),
+        expected,
+        `empty/whitespace summary: ${JSON.stringify(summary)}`,
+      );
+      assert.ok(
+        buildGoalDetailView(emptySummary, PARITY_NOW).lines.includes(expected),
+        `TUI detail should omit empty summary for ${JSON.stringify(summary)}`,
+      );
+    }
+  });
+
+  it("truncates long summary, blocker, and evidence identically in GUI and TUI", async () => {
+    const longSummary = `Summary ${"detail ".repeat(60)}`;
+    const longBlocker = `Blocker ${"blocked ".repeat(60)}`;
+    const longEvidence = `Evidence ${"green ".repeat(60)}`;
+    const longCycles = [
+      {
+        ...parityGoal("active", "implementing").cycles[0]!,
+        summary: longSummary,
+      },
+    ];
+    const goals = [
+      parityGoal("active", "implementing", { cycles: longCycles }),
+      parityGoal("unmet", "unmet", { blocker: longBlocker, cycles: longCycles }),
+      parityGoal("complete", "complete", { completionEvidence: longEvidence, cycles: longCycles }),
+    ];
+
+    const originalNow = Date.now;
+    Date.now = () => PARITY_NOW;
+    try {
+      for (const goal of goals) {
+        const expectedLatest = sharedFormatting.formatLatestCycleLine(goal, DIALOG_DETAIL_MAX_CHARS);
+        assert.equal(expectedLatest.length <= sharedFormatting.DIALOG_DETAIL_MAX_CHARS, true);
+        assert.equal(expectedLatest.endsWith("…"), true);
+
+        const tuiDetail = buildGoalDetailView(goal, PARITY_NOW);
+        assert.ok(tuiDetail.lines.includes(expectedLatest));
+
+        let expectedTruncatedAction: string | null = null;
+        if (goal.status === "unmet" && goal.blocker) {
+          expectedTruncatedAction = sharedFormatting.truncateLine(`Blocker: ${goal.blocker}`, DIALOG_DETAIL_MAX_CHARS);
+        } else if (goal.status === "complete" && goal.completionEvidence) {
+          expectedTruncatedAction = sharedFormatting.truncateLine(`Evidence: ${goal.completionEvidence}`, DIALOG_DETAIL_MAX_CHARS);
+        }
+        if (expectedTruncatedAction) {
+          assert.equal(expectedTruncatedAction.length <= DIALOG_DETAIL_MAX_CHARS, true);
+          assert.equal(expectedTruncatedAction.endsWith("…"), true);
+          assert.ok(tuiDetail.lines.includes(expectedTruncatedAction));
+        }
+
+        const gui = loadGui();
+        await gui.flush();
+        assert.ok(gui.eventHandler);
+        gui.eventHandler({ data: { sessionID: SESSION, goal } });
+        const guiTexts = flatten(gui.renderMenu())
+          .filter((node) => node.kind === "text")
+          .map((node) => node.props.text as string);
+        assert.ok(guiTexts.includes(expectedLatest), `${goal.status}: GUI latest cycle truncation`);
+        if (expectedTruncatedAction) {
+          assert.ok(guiTexts.includes(expectedTruncatedAction), `${goal.status}: GUI action truncation`);
+        }
+      }
+    } finally {
+      Date.now = originalNow;
+    }
+  });
+
+  it("GUI rendered output and TUI view models agree with shared helpers for every representative status", async () => {
+    const cases: Array<{
+      name: string;
+      goal: GoalCycleState;
+      closed: boolean;
+      hasPhaseProgress: boolean;
+    }> = [
+      {
+        name: "open",
+        goal: parityGoal("active", "implementing"),
+        closed: false,
+        hasPhaseProgress: true,
+      },
+      {
+        name: "paused",
+        goal: parityGoal("paused", "implementing", { stopReason: "user_paused" }),
+        closed: false,
+        hasPhaseProgress: true,
+      },
+      {
+        name: "budgetLimited",
+        goal: parityGoal("budgetLimited", "implementing", { stopReason: "budget" }),
+        closed: false,
+        hasPhaseProgress: true,
+      },
+      {
+        name: "usageLimited",
+        goal: parityGoal("usageLimited", "implementing", { stopReason: "usage_limit" }),
+        closed: false,
+        hasPhaseProgress: true,
+      },
+      {
+        name: "complete",
+        goal: parityGoal("complete", "complete"),
+        closed: true,
+        hasPhaseProgress: false,
+      },
+      {
+        name: "unmet",
+        goal: parityGoal("unmet", "unmet"),
+        closed: true,
+        hasPhaseProgress: false,
+      },
+      {
+        name: "interrupted-cancelled",
+        goal: parityGoal("cancelled", "implementing", { stopReason: "interrupted" }),
+        closed: true,
+        hasPhaseProgress: false,
+      },
+    ];
+
+    const originalNow = Date.now;
+    Date.now = () => PARITY_NOW;
+    try {
+      for (const entry of cases) {
+        const { goal } = entry;
+        const badge = sharedFormatting.goalStatusBadge(goal.status);
+        const progress = sharedFormatting.formatProgress(goal.status, goal.phase, goal.cycle);
+        const elapsed = sharedFormatting.formatElapsed(Math.max(0, (goal.closedAt ?? PARITY_NOW) - goal.activeSince));
+        const modelsLine = sharedFormatting.formatModelsLine(goal);
+        const planLine = sharedFormatting.formatPlanLine(goal);
+        const latestCycleLine = sharedFormatting.formatLatestCycleLine(goal, DIALOG_DETAIL_MAX_CHARS);
+
+        assert.equal(sharedFormatting.isClosedStatus(goal.status), entry.closed, entry.name);
+        if (entry.closed) {
+          assert.equal(progress, `cycle ${goal.cycle}`, entry.name);
+          assert.equal(progress.includes(goal.phase.replace(/_/g, " ")), false, entry.name);
+        } else {
+          assert.equal(progress, `${goal.phase.replace(/_/g, " ")} · cycle ${goal.cycle}`, entry.name);
+        }
+
+        const canResume =
+          goal.status === "paused" ||
+          goal.status === "budgetLimited" ||
+          goal.status === "usageLimited" ||
+          (goal.status === "cancelled" && goal.stopReason === "interrupted");
+
+        const gui = loadGui();
+        await gui.flush();
+        assert.ok(gui.eventHandler, entry.name);
+        gui.eventHandler({ data: { sessionID: SESSION, goal } });
+
+        const guiNodes = flatten(gui.renderMenu());
+        const guiTexts = guiNodes.filter((node) => node.kind === "text").map((node) => node.props.text as string);
+        const guiButtonTexts = guiNodes
+          .filter((node) => node.kind === "button")
+          .map((node) => node.props.text as string);
+        assert.ok(guiTexts.includes(goal.objective), `${entry.name}: objective`);
+        assert.ok(
+          guiTexts.includes(`${badge} · ${progress} · ${elapsed}`),
+          `${entry.name}: GUI status line should match shared badge/progress/elapsed`,
+        );
+        assert.ok(
+          guiTexts.includes(`Models: ${modelsLine}`),
+          `${entry.name}: GUI models line should match shared helper`,
+        );
+        assert.ok(guiTexts.includes(planLine), `${entry.name}: GUI plan line should match shared helper`);
+        assert.ok(guiTexts.includes(latestCycleLine), `${entry.name}: GUI latest cycle line should match shared helper`);
+        assert.ok(
+          guiTexts.some((text) => text.includes(`Elapsed ${elapsed}`)),
+          `${entry.name}: GUI cycle elapsed should match shared helper`,
+        );
+        assert.equal(guiButtonTexts.includes("Resume"), canResume, `${entry.name}: GUI Resume button`);
+
+        const promptView = buildPromptStatusView(goal, PARITY_NOW);
+        assert.ok(promptView, `${entry.name}: prompt view`);
+        assert.equal(promptView.progress, `${progress} · ${elapsed}`, `${entry.name}: TUI prompt progress`);
+        assert.equal(promptView.text, `◎ ${promptView.label} · ${progress} · ${elapsed}`, `${entry.name}: TUI prompt text`);
+
+        const sidebarView = buildSidebarView(goal, PARITY_NOW);
+        assert.ok(sidebarView, `${entry.name}: sidebar view`);
+        assert.equal(sidebarView.badge, badge, `${entry.name}: TUI sidebar badge`);
+        assert.equal(sidebarView.header, `Goal Cycle · ${badge}`, `${entry.name}: TUI sidebar header`);
+        assert.equal(sidebarView.modelsLine, modelsLine, `${entry.name}: TUI sidebar models line`);
+        const expectedSidebarPhase = entry.closed
+          ? `cycle ${goal.cycle}`
+          : goal.status === "paused"
+            ? "paused"
+            : goal.phase.replace(/_/g, " ");
+        const turns = goal.autoTurns > 0 ? ` · ${goal.autoTurns} auto-turn${goal.autoTurns === 1 ? "" : "s"}` : "";
+        const expectedSidebarProgress = entry.closed
+          ? `Cycle ${goal.cycle}`
+          : `${expectedSidebarPhase} · Cycle ${goal.cycle}`;
+        assert.equal(sidebarView.phase, expectedSidebarPhase, `${entry.name}: TUI sidebar phase`);
+        assert.equal(
+          sidebarView.summaryLine,
+          `${expectedSidebarProgress}${turns} · ${elapsed}`,
+          `${entry.name}: TUI sidebar summaryLine`,
+        );
+        if (entry.closed) {
+          assert.equal(
+            sidebarView.summaryLine.includes(goal.phase.replace(/_/g, " ")),
+            false,
+            `${entry.name}: TUI sidebar must not show retained phase`,
+          );
+        }
+
+        const detailView = buildGoalDetailView(goal, PARITY_NOW);
+        assert.ok(detailView.lines.includes(`Models: ${modelsLine}`), `${entry.name}: TUI detail models line`);
+        assert.ok(detailView.lines.includes(planLine), `${entry.name}: TUI detail plan line`);
+        assert.ok(detailView.lines.includes(latestCycleLine), `${entry.name}: TUI detail latest cycle line`);
+        assert.ok(
+          detailView.lines.some((line) => line.includes(`Elapsed ${elapsed}`)),
+          `${entry.name}: TUI detail elapsed`,
+        );
+        assert.equal(detailView.header, `Goal Cycle · ${badge}`, `${entry.name}: TUI detail header`);
+        assert.equal(detailView.canResume, canResume, `${entry.name}: TUI detail canResume`);
+      }
+    } finally {
+      Date.now = originalNow;
     }
   });
 });

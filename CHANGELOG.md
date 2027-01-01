@@ -7,6 +7,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
+- Consolidate duplicated pure formatting helpers (elapsed time, truncation, closed-status
+  detection, status badge/progress, dialog detail length, and models/plan/latest-cycle lines)
+  between the Desktop GUI (`gui/init.js`), the state machine (`src/state.ts`), and the TUI/shared
+  view layer (`src/view.ts`) into a single dependency-free `gui/shared.cjs` module consumed by all
+  three, preserving rendered output. The TUI sidebar now derives closed-status progress from the
+  shared helper instead of showing a retained phase, and latest-cycle lines omit trailing summary
+  separators when the summary is empty.
 - Document that the per-session keyed lock is scoped to one server plugin instance; multi-process
   shared-storage writers remain last-writer-wins because `StorageDomain` has no conditional
   write/transaction primitive (no unsafe storage-based pseudo-lock is added).
