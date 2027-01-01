@@ -61,8 +61,9 @@ To configure options, pass a single object entry for the package:
 }
 ```
 
-The package exports four entrypoints: `.` / `./server` (server plugin), `./tui` (TUI plugin), and
-`./rpc` (the RPC contract for other plugins and clients).
+The package exports five entrypoints: `.` / `./server` (server plugin), `./tui` (TUI plugin),
+`./gui-experimental` (OpenCode Desktop GUI plugin), and `./rpc` (the RPC contract for other plugins
+and clients).
 
 ### Peer dependencies
 
@@ -211,6 +212,23 @@ The TUI plugin (`./tui`):
 - Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
   **Goal Cycle: History**, **Goal Cycle: Clear**.
 
+## Desktop GUI
+
+The Desktop GUI plugin (`./gui-experimental`, `gui/plugin.toml` + `gui/init.js`) adds a composer
+pill above the session input, modelled after the built-in `/goal` pill:
+
+- Active goal: `Goal · implementing · cycle 2` with accent tone.
+- Other states: `Goal paused`, `Goal limited`, `Goal met`, `Goal unmet`, or `Goal cancelled` with
+  matching warning/success/danger tones.
+- Clicking the pill opens a popover with the objective, status/elapsed time, cycle and auto-turn
+  progress, selected implementer/reviewer models, plan state, latest cycle, and stop reason /
+  blocker / evidence, plus **Pause**, **Resume**, and **Clear**/**Dismiss** actions.
+- It calls the `goal-cycle` RPC (`get`, `pause`, `resume`, `clear`) and listens to the
+  `rpc.goal-cycle.updated` event, and declares only the `server-rpc` capability.
+
+OpenCode Desktop asks for plugin approval the first time a GUI plugin (or a changed version) is
+loaded. The pill appears automatically on the next load after enabling the plugin.
+
 ## RPC
 
 `opencode-goal-cycle-plugin/rpc` exports `GoalCycleRpc`, an `Rpc.define` contract with JSON Schema
@@ -274,6 +292,8 @@ python3 -m py_compile .github/scripts/release.py
 - `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
 - `src/tui.ts` — TUI plugin: RPC state controller, prompt-footer pill, detail dialog, sidebar slot,
   command palette entries.
+- `gui/plugin.toml`, `gui/init.js` — OpenCode Desktop GUI plugin: composer pill and detail
+  popover backed by the `goal-cycle` RPC.
 
 `npm test` runs the TypeScript tests directly with Node's native type stripping and
 `node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.
