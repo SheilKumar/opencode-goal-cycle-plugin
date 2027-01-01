@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.3] - 2027-01-01
+
+### Fixed
+- Stage plugin manifest in release version bump
+
 ### Fixed
 - Stage `gui/plugin.toml` in the Release workflow's version-bump commit so the Desktop GUI manifest
   version stays in sync with `package.json`, and assert manifest/package version parity in the GUI
@@ -172,7 +177,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.2...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.3...main
+[1.0.3]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.3
 [1.0.2]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.2
 [1.0.1]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.1
 [1.0.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.0
