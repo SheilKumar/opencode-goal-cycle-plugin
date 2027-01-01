@@ -70,6 +70,9 @@ export function isTerminalPhase(phase: GoalCyclePhase): boolean {
   return phase === "complete" || phase === "unmet" || phase === "cancelled";
 }
 
+/** Phases before `approve_goal_cycle_plan` allows implementation; plan approval is invalid here. */
+const PRE_APPROVAL_PHASES: readonly GoalCyclePhase[] = ["selecting_models", "planning", "awaiting_approval"];
+
 /** Phases in which the plugin may automatically continue the coordinator loop. */
 export function isContinuablePhase(phase: GoalCyclePhase): boolean {
   return phase === "implementing" || phase === "verifying" || phase === "reviewing";
@@ -314,6 +317,18 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
   const nullableString = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
   const createdAt = numberOr(raw.createdAt, now);
+  const updatedAt = numberOr(raw.updatedAt, createdAt);
+  const staleApproval = plan.approved === true && PRE_APPROVAL_PHASES.includes(phase);
+  if (staleApproval) {
+    history.push({
+      type: "plan_approval_reset",
+      detail: `Cleared stale plan approval for pre-approval phase ${phase}; draft plan retained`,
+      timestamp: updatedAt,
+    });
+    if (history.length > MAX_HISTORY_EVENTS) {
+      history.splice(0, history.length - MAX_HISTORY_EVENTS);
+    }
+  }
   return {
     id: raw.id,
     sessionID: raw.sessionID,
@@ -326,8 +341,8 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
       skipReview: models.skipReview === true,
     },
     plan: {
-      approved: plan.approved === true,
-      approvedAt: nullableNumber(plan.approvedAt),
+      approved: plan.approved === true && !staleApproval,
+      approvedAt: staleApproval ? null : nullableNumber(plan.approvedAt),
       criteria: normalizeStringList(plan.criteria),
       verificationCommands: normalizeStringList(plan.verificationCommands),
       summary: nullableString(plan.summary),
@@ -348,7 +363,7 @@ export function coerceGoalState(raw: unknown): GoalCycleState | null {
     blocker: nullableString(raw.blocker),
     stuckDetected: raw.stuckDetected === true,
     createdAt,
-    updatedAt: numberOr(raw.updatedAt, createdAt),
+    updatedAt,
     closedAt: nullableNumber(raw.closedAt),
     activeSince: numberOr(raw.activeSince, createdAt),
     lastContinuationAt: nullableNumber(raw.lastContinuationAt),
@@ -548,8 +563,16 @@ export async function setGoalCycle(storage: StorageLike, input: SetGoalCycleInpu
       );
     }
     if (goal.phase !== input.phase) {
+      const resetApproval =
+        IMPLEMENTATION_PHASES.includes(goal.phase) &&
+        PRE_APPROVAL_PHASES.includes(input.phase) &&
+        goal.plan.approved;
       goal.phase = input.phase;
       changes.push(`phase set to ${input.phase}`);
+      if (resetApproval) {
+        goal.plan = { ...goal.plan, approved: false, approvedAt: null };
+        changes.push("plan approval reset");
+      }
       mutated = true;
     }
   }

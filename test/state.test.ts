@@ -49,6 +49,27 @@ import { MemoryStorage } from "./helpers.ts";
 
 const SESSION = "ses_state_test";
 
+function legacyRawGoal(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: "legacy-1",
+    sessionID: SESSION,
+    objective: "Legacy goal",
+    status: "active",
+    phase: "planning",
+    models: { implementers: ["m1"], reviewers: ["r1"], skipReview: false },
+    plan: {
+      approved: true,
+      approvedAt: 1_234,
+      criteria: ["Legacy criterion"],
+      verificationCommands: ["npm test"],
+      summary: "Legacy plan",
+    },
+    createdAt: 100,
+    updatedAt: 200,
+    ...overrides,
+  };
+}
+
 function options(overrides: Record<string, unknown> = {}): GoalCycleOptions {
   return parseGoalCycleOptions(overrides);
 }
@@ -263,6 +284,85 @@ describe("persistence", () => {
     assert.equal(coerced.maxNoProgressTurns, 2);
   });
 
+  it("normalizes stale approval on legacy pre-approval records while retaining the draft plan", async () => {
+    for (const phase of ["selecting_models", "planning", "awaiting_approval"] as const) {
+      const storage = new MemoryStorage();
+      await storage.set(goalStorageKey(SESSION), legacyRawGoal({ phase }));
+      const goal = await loadGoal(storage, SESSION);
+      assert.ok(goal, phase);
+      assert.equal(goal.phase, phase);
+      assert.equal(goal.plan.approved, false, phase);
+      assert.equal(goal.plan.approvedAt, null, phase);
+      assert.deepEqual(goal.plan.criteria, ["Legacy criterion"], phase);
+      assert.deepEqual(goal.plan.verificationCommands, ["npm test"], phase);
+      assert.equal(goal.plan.summary, "Legacy plan", phase);
+      assert.equal(goal.history.at(-1)?.type, "plan_approval_reset", phase);
+      assert.equal(goal.history.at(-1)?.timestamp, 200, phase);
+
+      await assert.rejects(
+        setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 500 }),
+        (error: unknown) =>
+          error instanceof GoalCycleError &&
+          error.code === "invalid" &&
+          /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+        phase,
+      );
+    }
+  });
+
+  it("does not carry stale approval through selecting_models auto-advance to planning", async () => {
+    const storage = new MemoryStorage();
+    await storage.set(
+      goalStorageKey(SESSION),
+      legacyRawGoal({
+        phase: "selecting_models",
+        models: { implementers: [], reviewers: [], skipReview: false },
+      }),
+    );
+    const loaded = await loadGoal(storage, SESSION);
+    assert.equal(loaded?.plan.approved, false);
+    assert.equal(loaded?.plan.approvedAt, null);
+
+    const advanced = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      models: { implementers: ["m1"], reviewers: ["r1"] },
+      now: 500,
+    });
+    assert.equal(advanced.phase, "planning");
+    assert.equal(advanced.plan.approved, false);
+    assert.equal(advanced.plan.approvedAt, null);
+    assert.deepEqual(advanced.plan.criteria, ["Legacy criterion"]);
+    assert.deepEqual(advanced.plan.verificationCommands, ["npm test"]);
+    assert.equal(advanced.plan.summary, "Legacy plan");
+    assert.equal(advanced.plan.approved, false);
+
+    await assert.rejects(
+      setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 600 }),
+      /Cannot move to phase "implementing" before the plan is approved/,
+    );
+  });
+
+  it("preserves approved plans on implementation and closed terminal phases when coercing legacy records", () => {
+    for (const phase of ["implementing", "verifying", "reviewing"] as const) {
+      const goal = coerceGoalState(legacyRawGoal({ phase }));
+      assert.ok(goal, phase);
+      assert.equal(goal.plan.approved, true, phase);
+      assert.equal(goal.plan.approvedAt, 1_234, phase);
+      assert.equal(goal.history.some((event) => event.type === "plan_approval_reset"), false, phase);
+    }
+    for (const [phase, status] of [
+      ["complete", "complete"],
+      ["unmet", "unmet"],
+      ["cancelled", "cancelled"],
+    ] as const) {
+      const goal = coerceGoalState(legacyRawGoal({ phase, status }));
+      assert.ok(goal, phase);
+      assert.equal(goal.plan.approved, true, phase);
+      assert.equal(goal.plan.approvedAt, 1_234, phase);
+      assert.equal(goal.history.some((event) => event.type === "plan_approval_reset"), false, phase);
+    }
+  });
+
   it("clearSessionStorage removes goal and archive", async () => {
     const storage = new MemoryStorage();
     await startGoalCycle(storage, { sessionID: SESSION, objective: "Goal", now: 1 });
@@ -344,6 +444,109 @@ describe("setGoalCycle / approveGoalPlan", () => {
     assert.equal(goal.plan.summary, "The plan");
     assert.equal(goal.updatedAt, 500);
     assert.equal(goal.history.at(-1)?.type, "plan_approved");
+  });
+
+  it("moving from an implementation phase back to a pre-approval phase clears approval but keeps the draft plan", async () => {
+    const storage = new MemoryStorage();
+    const { goal: approved } = await createApprovedGoal(storage);
+    assert.equal(approved.phase, "implementing");
+    assert.equal(approved.plan.approved, true);
+
+    const reset = await setGoalCycle(storage, { sessionID: SESSION, phase: "planning", now: 5_000 });
+    assert.equal(reset.phase, "planning");
+    assert.equal(reset.status, "active");
+    assert.equal(reset.plan.approved, false);
+    assert.equal(reset.plan.approvedAt, null);
+    assert.deepEqual(reset.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.deepEqual(reset.plan.verificationCommands, ["npm test", "npm run typecheck"]);
+    assert.equal(reset.plan.summary, "Implement feature X in two files");
+    assert.equal(reset.updatedAt, 5_000);
+    assert.equal(reset.noProgressTurns, 0);
+    const event = reset.history.at(-1);
+    assert.equal(event?.type, "updated");
+    assert.match(event?.detail ?? "", /phase set to planning/);
+    assert.match(event?.detail ?? "", /plan approval reset/);
+
+    const persisted = await loadGoal(storage, SESSION);
+    assert.equal(persisted?.plan.approved, false);
+    assert.equal(persisted?.plan.approvedAt, null);
+    assert.deepEqual(persisted?.plan.criteria, ["All tests pass", "Typecheck passes"]);
+
+    // Re-entering implementation without re-approval is rejected and leaves the goal in planning.
+    await assert.rejects(
+      setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 5_100 }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+    );
+    assert.equal((await loadGoal(storage, SESSION))?.phase, "planning");
+
+    // Approving again succeeds and allows implementation again.
+    const reapproved = await approveGoalPlan(storage, {
+      sessionID: SESSION,
+      criteria: ["All tests pass", "Typecheck passes"],
+      verificationCommands: ["npm test", "npm run typecheck"],
+      summary: "Approved again",
+      now: 6_000,
+    });
+    assert.equal(reapproved.phase, "implementing");
+    assert.equal(reapproved.plan.approved, true);
+    assert.equal(reapproved.plan.approvedAt, 6_000);
+
+    const back = await setGoalCycle(storage, { sessionID: SESSION, phase: "implementing", now: 7_000 });
+    assert.equal(back.phase, "implementing");
+    assert.equal(back.plan.approved, true);
+    assert.equal(back.plan.approvedAt, 6_000);
+  });
+
+  it("clears approval for every implementation-to-pre-approval phase transition", async () => {
+    const sources = ["implementing", "verifying", "reviewing"] as const;
+    const targets = ["selecting_models", "planning", "awaiting_approval"] as const;
+    for (const source of sources) {
+      for (const target of targets) {
+        const storage = new MemoryStorage();
+        await createApprovedGoal(storage);
+        if (source !== "implementing") {
+          await setGoalCycle(storage, { sessionID: SESSION, phase: source, now: 2_500 });
+        }
+        const updated = await setGoalCycle(storage, { sessionID: SESSION, phase: target, now: 3_000 });
+        assert.equal(updated.phase, target, `${source} -> ${target}`);
+        assert.equal(updated.plan.approved, false, `${source} -> ${target}`);
+        assert.equal(updated.plan.approvedAt, null, `${source} -> ${target}`);
+        assert.deepEqual(updated.plan.criteria, ["All tests pass", "Typecheck passes"], `${source} -> ${target}`);
+        assert.deepEqual(
+          updated.plan.verificationCommands,
+          ["npm test", "npm run typecheck"],
+          `${source} -> ${target}`,
+        );
+        assert.equal(updated.plan.summary, "Implement feature X in two files", `${source} -> ${target}`);
+        assert.match(updated.history.at(-1)?.detail ?? "", /plan approval reset/, `${source} -> ${target}`);
+      }
+    }
+  });
+
+  it("keeps plan approval for implementation-to-implementation moves and no-op phase updates", async () => {
+    const storage = new MemoryStorage();
+    const { goal: approved } = await createApprovedGoal(storage);
+    assert.equal(approved.plan.approvedAt, 2_000);
+
+    const verifying = await setGoalCycle(storage, { sessionID: SESSION, phase: "verifying", now: 4_000 });
+    assert.equal(verifying.phase, "verifying");
+    assert.equal(verifying.plan.approved, true);
+    assert.equal(verifying.plan.approvedAt, 2_000);
+
+    const reviewing = await setGoalCycle(storage, { sessionID: SESSION, phase: "reviewing", now: 4_100 });
+    assert.equal(reviewing.phase, "reviewing");
+    assert.equal(reviewing.plan.approved, true);
+    assert.equal(reviewing.plan.approvedAt, 2_000);
+
+    const noop = await setGoalCycle(storage, { sessionID: SESSION, phase: "reviewing", now: 4_200 });
+    assert.equal(noop.phase, "reviewing");
+    assert.equal(noop.plan.approved, true);
+    assert.equal(noop.plan.approvedAt, 2_000);
+    assert.equal(noop.updatedAt, reviewing.updatedAt);
+    assert.deepEqual(noop.history, reviewing.history);
   });
 
   it("rejects approval without criteria, without a goal, or while paused", async () => {
@@ -465,6 +668,27 @@ describe("setGoalCycle / approveGoalPlan", () => {
     assert.equal(updated.phase, "planning");
     assert.equal(updated.cycle, 0);
     assert.equal(updated.history.at(-1)?.type, "updated");
+    assert.equal((updated.history.at(-1)?.detail.match(/plan approval reset/g) ?? []).length, 1);
+  });
+
+  it("does not duplicate plan approval reset when the objective changes and the phase moves to a pre-approval phase", async () => {
+    const storage = new MemoryStorage();
+    await createApprovedGoal(storage);
+    const updated = await setGoalCycle(storage, {
+      sessionID: SESSION,
+      objective: "New objective",
+      phase: "awaiting_approval",
+      now: 3_000,
+    });
+    assert.equal(updated.objective, "New objective");
+    assert.equal(updated.phase, "awaiting_approval");
+    assert.equal(updated.plan.approved, false);
+    assert.deepEqual(updated.plan.criteria, []);
+    const detail = updated.history.at(-1)?.detail ?? "";
+    assert.equal((detail.match(/plan approval reset/g) ?? []).length, 1);
+    assert.match(detail, /objective updated \(plan approval reset\)/);
+    assert.match(detail, /phase set to awaiting_approval/);
+    assert.doesNotMatch(detail, /phase set to planning/);
   });
 });
 

@@ -1274,8 +1274,10 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       description:
         "Create or update the goal cycle for this session: set/update the objective, record the selected implementer " +
         "and reviewer models (or skipReview), and advance the workflow phase (selecting_models → planning → " +
-        "awaiting_approval). Changing the objective resets plan approval. Phases implementing/verifying/reviewing " +
-        "require an approved plan (use approve_goal_cycle_plan).",
+        "awaiting_approval). Changing the objective resets plan approval. Moving from implementing/verifying/reviewing " +
+        "back to selecting_models/planning/awaiting_approval clears plan approval while retaining the draft plan " +
+        "(criteria, verificationCommands, summary), so re-entering implementation requires approve_goal_cycle_plan " +
+        "again. Phases implementing/verifying/reviewing require an approved plan (use approve_goal_cycle_plan).",
       input: {
         type: "object",
         properties: {
@@ -1301,7 +1303,10 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
           phase: {
             type: "string",
             enum: [...SETTABLE_PHASES],
-            description: "Workflow phase to record.",
+            description:
+              "Workflow phase to record. Moving from implementing/verifying/reviewing back to " +
+              "selecting_models/planning/awaiting_approval clears plan approval while retaining the draft plan " +
+              "(criteria, verificationCommands, summary) and requires approve_goal_cycle_plan again.",
           },
         },
         additionalProperties: false,
@@ -1559,8 +1564,11 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       name: "update_goal_cycle_status",
       description:
         "Pause the goal cycle while waiting on the user or blocked (action pause, default reason awaiting_user), " +
-        "resume a paused/interrupted/limited goal (action resume), and/or update the workflow phase. Resuming and " +
-        "phase updates to implementing/verifying/reviewing are refused from restricted agents such as plan.",
+        "resume a paused/interrupted/limited goal (action resume), and/or update the workflow phase. Moving from " +
+        "implementing/verifying/reviewing back to selecting_models/planning/awaiting_approval clears plan approval " +
+        "while retaining the draft plan (criteria, verificationCommands, summary) and requires " +
+        "approve_goal_cycle_plan again. Resuming and phase updates to implementing/verifying/reviewing are refused " +
+        "from restricted agents such as plan.",
       input: {
         type: "object",
         properties: {
@@ -1576,7 +1584,10 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
           phase: {
             type: "string",
             enum: [...SETTABLE_PHASES],
-            description: "Optional workflow phase update.",
+            description:
+              "Optional workflow phase update. Moving from implementing/verifying/reviewing back to " +
+              "selecting_models/planning/awaiting_approval clears plan approval while retaining the draft plan " +
+              "(criteria, verificationCommands, summary) and requires approve_goal_cycle_plan again.",
           },
         },
         additionalProperties: false,
