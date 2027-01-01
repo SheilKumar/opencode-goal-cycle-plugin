@@ -1100,6 +1100,150 @@ describe("goal-cycle tools", () => {
     );
   });
 
+  it("set_goal_cycle moving back to a pre-approval phase clears approval until re-approved", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    const approved = await server.currentGoal(SESSION);
+    assert.equal(approved?.phase, "implementing");
+    assert.equal(approved?.plan.approved, true);
+    assert.equal(approved?.plan.approvedAt !== null, true);
+
+    const reset = await server.callTool("set_goal_cycle", { phase: "planning" }, { sessionID: SESSION });
+    assert.match(String(reset.content), /Goal cycle state updated/);
+    let goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "planning");
+    assert.equal(goal?.plan.approved, false);
+    assert.equal(goal?.plan.approvedAt, null);
+    assert.deepEqual(goal?.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.deepEqual(goal?.plan.verificationCommands, ["npm test"]);
+    assert.equal(goal?.plan.summary, "Plan summary");
+    assert.match(goal?.history.at(-1)?.detail ?? "", /phase set to planning/);
+    assert.match(goal?.history.at(-1)?.detail ?? "", /plan approval reset/);
+    assert.match(server.instructionsText(SESSION) ?? "", /Plan approved: no/);
+
+    await assert.rejects(
+      server.callTool("set_goal_cycle", { phase: "implementing" }, { sessionID: SESSION }),
+      /Cannot move to phase "implementing" before the plan is approved/,
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "planning");
+
+    await approvePlan(server);
+    goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "implementing");
+    assert.equal(goal?.plan.approved, true);
+
+    const allowed = await server.callTool("set_goal_cycle", { phase: "implementing" }, { sessionID: SESSION });
+    assert.match(String(allowed.content), /Goal cycle state updated/);
+    assert.equal((await server.currentGoal(SESSION))?.phase, "implementing");
+  });
+
+  it("update_goal_cycle_status phase moves back to pre-approval clear plan approval", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool("update_goal_cycle_status", { phase: "verifying" }, { sessionID: SESSION });
+    let goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "verifying");
+    assert.equal(goal?.plan.approved, true);
+
+    const reset = await server.callTool(
+      "update_goal_cycle_status",
+      { phase: "awaiting_approval" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(reset.content), /Phase set to awaiting_approval/);
+    goal = await server.currentGoal(SESSION);
+    assert.equal(goal?.phase, "awaiting_approval");
+    assert.equal(goal?.plan.approved, false);
+    assert.equal(goal?.plan.approvedAt, null);
+    assert.deepEqual(goal?.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.deepEqual(goal?.plan.verificationCommands, ["npm test"]);
+    assert.equal(goal?.plan.summary, "Plan summary");
+    assert.match(server.instructionsText(SESSION) ?? "", /Plan approved: no/);
+
+    await assert.rejects(
+      server.callTool("update_goal_cycle_status", { phase: "reviewing" }, { sessionID: SESSION }),
+      /Cannot move to phase "reviewing" before the plan is approved/,
+    );
+    assert.equal((await server.currentGoal(SESSION))?.phase, "awaiting_approval");
+
+    // Combined pause + pre-approval phase from an approved implementation phase also resets approval.
+    const combinedServer = await boot();
+    await startAndApprove(combinedServer);
+    const combined = await combinedServer.callTool(
+      "update_goal_cycle_status",
+      { action: "pause", phase: "planning" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(combined.content), /Goal paused/);
+    assert.match(String(combined.content), /Phase set to planning/);
+    const combinedGoal = await combinedServer.currentGoal(SESSION);
+    assert.equal(combinedGoal?.status, "paused");
+    assert.equal(combinedGoal?.phase, "planning");
+    assert.equal(combinedGoal?.plan.approved, false);
+    assert.equal(combinedGoal?.plan.approvedAt, null);
+    assert.deepEqual(combinedGoal?.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.equal(combinedGoal?.plan.summary, "Plan summary");
+
+    // Resuming the paused goal keeps it in planning without approval.
+    const resumed = await combinedServer.callTool(
+      "update_goal_cycle_status",
+      { action: "resume" },
+      { sessionID: SESSION },
+    );
+    assert.match(String(resumed.content), /Goal resumed/);
+    assert.equal((await combinedServer.currentGoal(SESSION))?.phase, "planning");
+    assert.equal((await combinedServer.currentGoal(SESSION))?.plan.approved, false);
+  });
+
+  it("normalizes legacy pre-approval approval so status updates and completion reject atomically", async () => {
+    const server = await boot();
+    await startAndApprove(server);
+    await server.callTool(
+      "record_goal_cycle",
+      { summary: "Done", checksPassed: true, materialIssues: 0 },
+      { sessionID: SESSION },
+    );
+    const recorded = await server.currentGoal(SESSION);
+    assert.ok(recorded);
+    await saveGoal(server.mock.storage, {
+      ...recorded,
+      phase: "awaiting_approval",
+      plan: { ...recorded.plan, approved: true, approvedAt: 2_000 },
+    });
+
+    const before = await server.currentGoal(SESSION);
+    assert.ok(before);
+    assert.equal(before.phase, "awaiting_approval");
+    assert.equal(before.plan.approved, false);
+    assert.equal(before.plan.approvedAt, null);
+    assert.deepEqual(before.plan.criteria, ["All tests pass", "Typecheck passes"]);
+    assert.deepEqual(before.plan.verificationCommands, ["npm test"]);
+    assert.equal(before.plan.summary, "Plan summary");
+    assert.equal(before.history.at(-1)?.type, "plan_approval_reset");
+
+    const emitsBefore = server.mock.rpcEmits.length;
+    const instructionsBefore = server.mock.instructionCalls.length;
+    await assert.rejects(
+      server.callTool("update_goal_cycle_status", { phase: "implementing" }, { sessionID: SESSION }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "invalid" &&
+        /Cannot move to phase "implementing" before the plan is approved/.test(error.message),
+    );
+    assert.deepEqual(await server.currentGoal(SESSION), before);
+    assert.equal(server.mock.rpcEmits.length, emitsBefore);
+    assert.equal(server.mock.instructionCalls.length, instructionsBefore);
+
+    await assert.rejects(
+      server.callTool("complete_goal_cycle", { status: "complete", evidence: "verified" }, { sessionID: SESSION }),
+      (error: unknown) =>
+        error instanceof GoalCycleError &&
+        error.code === "gate_failed" &&
+        /The plan has not been approved/.test(error.message),
+    );
+    assert.deepEqual(await server.currentGoal(SESSION), before);
+  });
+
   it("set_goal_cycle rejects enabling skipReview after a recorded cycle", async () => {
     const server = await boot();
     await startGoal(server, "Ship feature X");

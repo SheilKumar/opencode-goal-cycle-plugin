@@ -7,6 +7,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- Reset plan approval when `set_goal_cycle` / `update_goal_cycle_status` moves a goal from an
+  implementation phase (`implementing`/`verifying`/`reviewing`) back to a pre-approval phase
+  (`selecting_models`/`planning`/`awaiting_approval`), retaining the draft `criteria`,
+  `verificationCommands`, and `summary` so re-entering implementation requires
+  `approve_goal_cycle_plan` again.
 - Archive open goals cleared with `clear_goal_cycle` / `/goal-cycle clear` as closed `cancelled` goals
   (`closedAt` set, `stopReason: "cleared"`, `cleared` history event) instead of leaving an active
   record in goal-cycle history; already-closed goals keep their final status, phase, stop reason,

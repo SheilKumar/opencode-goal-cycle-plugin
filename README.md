@@ -119,7 +119,11 @@ the fact. Disabling `skipReview` is always allowed.
 2. **Plan (read-only, hard gate)** — the coordinator inspects the repo, presents a plan, saves it
    with `draft_goal_cycle_plan`, and waits in phase `awaiting_approval`. Users can request edits;
    the coordinator revises and calls `draft_goal_cycle_plan` again. Implementation cannot start
-   until the user explicitly approves and the coordinator calls `approve_goal_cycle_plan`.
+   until the user explicitly approves and the coordinator calls `approve_goal_cycle_plan`. Moving a
+   goal from an implementation phase (`implementing`/`verifying`/`reviewing`) back to a pre-approval
+   phase (`selecting_models`/`planning`/`awaiting_approval`) clears plan approval while retaining the
+   draft plan (`criteria`, `verificationCommands`, `summary`), so re-entering implementation requires
+   `approve_goal_cycle_plan` again.
 3. **Implement → verify → review → fix cycles** — the coordinator runs the implementer subagents
    with the selected implementer model(s), verifies integrated checks, runs fresh reviewer
    subagents with the selected reviewer model(s) unless review is skipped, reconciles findings,
@@ -133,11 +137,11 @@ the fact. Disabling `skipReview` is always allowed.
 | --- | --- |
 | `get_goal_cycle` | Read the full goal state (status, phase, cycle, plan, models, implementer sessions, latest cycle). |
 | `get_goal_cycle_history` | Read the current goal and archived goal cycles. |
-| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Selecting complete model roles while in `selecting_models` advances to `planning`. Restricted agents (`plan`) cannot create a goal or set implementation phases unless `allow_goal_execution_from_plan` is true. |
+| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. Moving the phase from an implementation phase back to a pre-approval phase clears plan approval while retaining draft `criteria`, `verificationCommands`, and `summary`, so re-entering implementation requires `approve_goal_cycle_plan` again. Selecting complete model roles while in `selecting_models` advances to `planning`. Restricted agents (`plan`) cannot create a goal or set implementation phases unless `allow_goal_execution_from_plan` is true. |
 | `draft_goal_cycle_plan` | Save or update the draft plan (`criteria`, `verificationCommands`, `summary`) and move to `awaiting_approval` without approving. Omitted fields keep their previous draft values. |
 | `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. Refused from restricted agents (`plan`) unless `allow_goal_execution_from_plan` is true. |
 | `record_goal_cycle` | Record one cycle: `summary`, `checksPassed`, `verificationSummary`, `materialIssues`, `blockers`, `implementerSessions`, optional `cycle`. Triggers the stuck-loop pause when applicable. |
-| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming and phase updates to `implementing`/`verifying`/`reviewing` from a restricted agent (`plan`) are refused unless `allow_goal_execution_from_plan` is true; pause and pre-approval phase changes remain allowed. The complete action+phase combination is validated before any state change, timer cancellation, or `updated` event, so invalid combinations (for example resume + `implementing` without an approved plan) are rejected atomically. |
+| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Phase updates from an implementation phase back to a pre-approval phase clear plan approval while retaining the draft plan. Resuming and phase updates to `implementing`/`verifying`/`reviewing` from a restricted agent (`plan`) are refused unless `allow_goal_execution_from_plan` is true; pause and pre-approval phase changes remain allowed. The complete action+phase combination is validated before any state change, timer cancellation, or `updated` event, so invalid combinations (for example resume + `implementing` without an approved plan) are rejected atomically. |
 | `complete_goal_cycle` | Close the goal: `status: "complete"` with `evidence` (exit gate enforced) or `status: "unmet"` with a `blocker`. |
 | `stop_goal_cycle` | Cancel the goal terminally. |
 | `clear_goal_cycle` | Archive and clear the active goal. Open goals are closed as `cancelled` (`stopReason: "cleared"`, `closedAt` and a `cleared` history event recorded) before archiving; already-closed goals are archived with their final status unchanged. |
@@ -166,6 +170,10 @@ are never overwritten):
 
 If any condition fails, the tool rejects with a numbered list of every unmet condition. `status:
 "unmet"` requires a non-empty `blocker`.
+
+Moving a goal from an implementation phase back to a pre-approval phase clears plan approval while
+keeping the draft plan fields, so the exit gate stays closed until `approve_goal_cycle_plan` is
+called again.
 
 ### Stuck-loop guardrail
 
