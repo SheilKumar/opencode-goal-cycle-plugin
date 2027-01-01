@@ -463,6 +463,148 @@ describe("GoalCycleTuiController", () => {
     assert.equal(controller.snapshot("ses_never_loaded").loaded, false);
   });
 
+  it("retries an initial ensure after a transient RPC failure", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal({ phase: "implementing" });
+    state.getError = new Error("rpc offline");
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 1);
+    let snapshot = controller.snapshot(SESSION);
+    assert.equal(snapshot.error, "rpc offline");
+    assert.equal(snapshot.loaded, true);
+    assert.equal(snapshot.goal, null);
+
+    state.getError = null;
+    state.goal = goal;
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2, "ensure retries after the failed initial load");
+    snapshot = controller.snapshot(SESSION);
+    assert.equal(snapshot.goal?.id, goal.id);
+    assert.equal(snapshot.error, null);
+    assert.equal(snapshot.loaded, true);
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2, "repeated ensure after success does not refetch");
+  });
+
+  it("deduplicates concurrent ensure calls and retries after a shared failure", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal();
+    state.getError = new Error("rpc offline");
+
+    await Promise.all([controller.ensure(SESSION), controller.ensure(SESSION)]);
+    assert.equal(state.getCount, 1, "concurrent ensure shares one in-flight get");
+    assert.equal(controller.snapshot(SESSION).error, "rpc offline");
+    assert.equal(controller.snapshot(SESSION).loaded, true);
+
+    state.getError = null;
+    state.goal = goal;
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2);
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+    assert.equal(controller.snapshot(SESSION).error, null);
+  });
+
+  it("loads via refresh after a failed ensure and caches a successful refresh", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal();
+    state.getError = new Error("rpc offline");
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 1);
+    assert.equal(controller.snapshot(SESSION).error, "rpc offline");
+
+    state.getError = null;
+    state.goal = goal;
+    await controller.refresh(SESSION);
+    assert.equal(state.getCount, 2);
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+    assert.equal(controller.snapshot(SESSION).error, null);
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2, "ensure reuses state loaded by refresh");
+  });
+
+  it("retries after a synchronous rpc.get throw without poisoning pending state", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal();
+    const originalGet = rpc.get;
+    rpc.get = ((input: { sessionID: string }) => {
+      state.calls.push({ method: "get", input });
+      state.getCount += 1;
+      throw new Error("sync offline");
+    }) as unknown as GoalCycleRpcClient["get"];
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 1);
+    assert.equal(controller.snapshot(SESSION).error, "sync offline");
+    assert.equal(controller.snapshot(SESSION).loaded, true);
+
+    rpc.get = originalGet;
+    state.goal = goal;
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2);
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+    assert.equal(controller.snapshot(SESSION).error, null);
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 2, "repeated ensure after recovery does not refetch");
+  });
+
+  it("lets a re-entrant ensure from an onChange listener retry after failure", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal();
+    state.getError = new Error("rpc offline");
+
+    let retried = false;
+    let retryPromise: Promise<void> | undefined;
+    controller.onChange(() => {
+      if (retried || !controller.snapshot(SESSION).error) return;
+      retried = true;
+      state.getError = null;
+      state.goal = goal;
+      retryPromise = controller.ensure(SESSION);
+    });
+
+    await controller.ensure(SESSION);
+    await retryPromise;
+    assert.equal(retried, true);
+    assert.equal(state.getCount, 2, "re-entrant ensure triggers a fresh fetch");
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+    assert.equal(controller.snapshot(SESSION).error, null);
+  });
+
+  it("allows ensure to retry after a refresh failure following a successful load", async () => {
+    const { rpc, state } = createFakeRpc();
+    const controller = new GoalCycleTuiController(rpc);
+    const goal = makeGoal();
+    state.goal = goal;
+
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 1);
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+
+    state.getError = new Error("rpc offline");
+    await controller.refresh(SESSION);
+    assert.equal(state.getCount, 2);
+    assert.equal(controller.snapshot(SESSION).error, "rpc offline");
+    assert.equal(controller.snapshot(SESSION).goal?.id, goal.id);
+
+    state.getError = null;
+    const updated = makeGoal({ id: "goal-tui-2" });
+    state.goal = updated;
+    await controller.ensure(SESSION);
+    assert.equal(state.getCount, 3);
+    assert.equal(controller.snapshot(SESSION).goal?.id, "goal-tui-2");
+    assert.equal(controller.snapshot(SESSION).error, null);
+  });
+
   it("loads history, pauses, resumes, stops, and clears through the RPC", async () => {
     const { rpc, state } = createFakeRpc();
     const controller = new GoalCycleTuiController(rpc);
