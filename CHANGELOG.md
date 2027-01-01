@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this
+project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2027-01-01
+
+### Added
+- Add durable per-session goal-cycle state (`session/<sessionID>/goal`) with bounded lifecycle
+  history and a 25-entry archive per session.
+- Add structured coordinator tools: `get_goal_cycle`, `get_goal_cycle_history`, `set_goal_cycle`,
+  `approve_goal_cycle_plan`, `record_goal_cycle`, `update_goal_cycle_status`,
+  `complete_goal_cycle`, `stop_goal_cycle`, and `clear_goal_cycle`.
+- Add enforced exit gate for `complete_goal_cycle` that reports every unmet condition.
+- Add stuck-loop guardrail that pauses the goal when the same normalized blocker or failure
+  persists across two consecutive cycles without meaningful reduction.
+- Add auto-continuation prompts with budgets (`max_auto_turns`, `max_duration_seconds`,
+  `max_cycles`), no-progress detection, and continuation failure handling.
+- Add `/goal-cycle` command family (`status`, `history`, `pause`, `resume`, `stop`/`cancel`,
+  `clear`/`off`/`reset`/`none`, `edit <objective>`, `replace <objective>`, `<objective>`) plus
+  `/pause_goal_cycle` and `/resume_goal_cycle`.
+- Add automatic `implementer` and `reviewer` subagent registration without overwriting existing
+  agents.
+- Add Plan-mode protection for starting, resuming, and auto-continuing goals.
+- Add session instruction entry sync (`goal-cycle`) so state survives compaction.
+- Add typed `goal-cycle` RPC contract (JSON Schema) with `get`, `history`, `pause`, `resume`,
+  `stop`, `clear`, and an `updated` event.
+- Add TUI plugin with a live `sidebar.content` goal status block and Goal Cycle command palette
+  entries.
+- Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
+  Publishing, and develop back-merge).
+
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.1.0...main
+[0.1.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.0

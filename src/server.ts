@@ -1,0 +1,1476 @@
+/**
+ * OpenCode V2 server plugin: goal-driven implement → verify → review → fix
+ * cycles with durable state, an enforced exit gate, budgets, a stuck-loop
+ * guardrail, auto-continuation prompts, commands, tools, and a typed RPC.
+ */
+import { Plugin } from "@opencode/plugin";
+import type { CommandInvocation } from "@opencode/plugin/promise/command";
+import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
+import type { ToolContext } from "@opencode/plugin/promise/tool";
+
+import {
+  formatContinuationPrompt,
+  formatCoordinatorInstructions,
+  formatInstructions,
+  formatWrapUpPrompt,
+  INSTRUCTIONS_KEY,
+} from "./prompts.ts";
+import { GoalCycleRpc } from "./rpc.ts";
+import {
+  accountContinuationProgress,
+  applyOptionLimits,
+  approveGoalPlan,
+  clearGoalCycle,
+  clearSessionStorage,
+  completeGoalCycle,
+  evaluateAutoContinuation,
+  isClosedStatus,
+  isContinuablePhase,
+  isExitGateMet,
+  loadGoal,
+  loadSessionState,
+  pauseGoalCycle,
+  recordGoalCycle,
+  restoreContinuationStamp,
+  resumeGoalCycle,
+  saveGoal,
+  setGoalCycle,
+  shouldHaveInstructions,
+  stampContinuationSent,
+  startGoalCycle,
+  stopGoalCycle,
+  transitionGoalStatus,
+  validateObjective,
+  type ClearGoalCycleResult,
+  type ContinuationDecision,
+  type StorageLike,
+} from "./state.ts";
+import {
+  GoalCycleError,
+  parseGoalCycleOptions,
+  type GoalCycleOptions,
+  type GoalCyclePhase,
+  type GoalCycleState,
+} from "./types.ts";
+import {
+  optionalBoolean,
+  optionalEnum,
+  optionalInteger,
+  optionalSessionMap,
+  optionalString,
+  optionalStringArray,
+  requireBoolean,
+  requireRecord,
+  requireString,
+} from "./validate.ts";
+import { formatGoalCycleHistory, formatGoalCycleStatus, truncateLine } from "./view.ts";
+
+export type ServerContext = Plugin.Context;
+
+export const PLUGIN_ID = "goal-cycle";
+export const IMPLEMENTER_AGENT_ID = "implementer";
+export const REVIEWER_AGENT_ID = "reviewer";
+
+/**
+ * Same system prompt as the V1 `implementer` subagent definition, so behavior
+ * is unchanged when the plugin registers the agent itself.
+ */
+export const IMPLEMENTER_SYSTEM_PROMPT =
+  "Implement the assigned change within your file ownership. Respect project instructions, existing work, and " +
+  "concurrent writers. Request coordination for edits outside scope. Add or update relevant tests within scope and " +
+  "run focused checks. Do not commit, push, deploy, or discard changes. Report files changed, behavior, checks, and " +
+  "remaining risks.";
+
+/**
+ * Same system prompt as the V1 `reviewer` subagent definition.
+ */
+export const REVIEWER_SYSTEM_PROMPT =
+  "Review independently using only supplied evidence and local read, glob, and grep. Never modify anything. Check the " +
+  "complete change against requirements, including logic, integration, edge cases, regressions, error handling, and " +
+  "test coverage. Report material issues by severity with file and line, concrete failure scenario, and proposed " +
+  "correction. Distinguish missing evidence from defects. State whether you found any blockers and what you could not " +
+  "verify.";
+
+export const EVENT_TYPES = [
+  "session.agent.selected",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.retry.scheduled",
+  "session.deleted",
+] as const;
+
+const NO_ARGS_SCHEMA = { type: "object", properties: {}, additionalProperties: false } as const;
+
+const SETTABLE_PHASES: readonly GoalCyclePhase[] = [
+  "selecting_models",
+  "planning",
+  "awaiting_approval",
+  "implementing",
+  "verifying",
+  "reviewing",
+];
+
+// ---------------------------------------------------------------------------
+// Command parsing
+// ---------------------------------------------------------------------------
+
+export type ParsedGoalCycleCommand =
+  | { kind: "status" }
+  | { kind: "history" }
+  | { kind: "pause" }
+  | { kind: "resume" }
+  | { kind: "stop" }
+  | { kind: "clear" }
+  | { kind: "edit"; objective: string }
+  | { kind: "replace"; objective: string }
+  | { kind: "start"; objective: string }
+  | { kind: "help" }
+  | { kind: "invalid"; message: string };
+
+/** Parse the argument text of the goal-cycle command into a subcommand or a new objective. */
+export function parseGoalCycleCommand(raw: string, commandName = "goal-cycle"): ParsedGoalCycleCommand {
+  const text = (raw ?? "").trim();
+  if (!text) return { kind: "status" };
+  const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(text);
+  const head = (match?.[1] ?? "").toLowerCase();
+  const rest = (match?.[2] ?? "").trim();
+  switch (head) {
+    case "status":
+      return { kind: "status" };
+    case "history":
+      return { kind: "history" };
+    case "pause":
+      return { kind: "pause" };
+    case "resume":
+    case "continue":
+      return { kind: "resume" };
+    case "stop":
+    case "cancel":
+      return { kind: "stop" };
+    case "clear":
+    case "off":
+    case "reset":
+    case "none":
+      return { kind: "clear" };
+    case "help":
+    case "--help":
+    case "-h":
+      return { kind: "help" };
+    case "edit":
+      if (!rest) return { kind: "invalid", message: `Usage: /${commandName} edit <objective>` };
+      return { kind: "edit", objective: rest };
+    case "replace":
+      if (!rest) return { kind: "invalid", message: `Usage: /${commandName} replace <objective>` };
+      return { kind: "replace", objective: rest };
+    default:
+      return { kind: "start", objective: text };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event shapes (structural subset of the OpenCode session events we consume)
+// ---------------------------------------------------------------------------
+
+export type GoalCycleEvent =
+  | { type: "session.agent.selected"; data: { sessionID: string; agent: string; previous?: string } }
+  | { type: "session.execution.started"; data: { sessionID: string } }
+  | { type: "session.execution.succeeded"; data: { sessionID: string } }
+  | {
+      type: "session.execution.failed";
+      data: { sessionID: string; error: { type?: string; message?: string; status?: number } };
+    }
+  | { type: "session.execution.interrupted"; data: { sessionID: string; reason: string } }
+  | { type: "session.retry.scheduled"; data: { sessionID: string; attempt?: number; at?: number } }
+  | { type: "session.deleted"; data: { sessionID: string } };
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+interface TrackedSession {
+  agent?: string;
+  busy: boolean;
+  retryPending: boolean;
+  lastRetryAt?: number;
+}
+
+interface Disposable {
+  dispose: () => Promise<void>;
+}
+
+interface InstructionsEntryApi {
+  put?: (input: { sessionID: string; key: string; value: unknown }) => Promise<void>;
+  remove?: (input: { sessionID: string; key: string }) => Promise<void>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function isUsageLimitError(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  if (error.status === 429) return true;
+  const text = `${typeof error.type === "string" ? error.type : ""} ${
+    typeof error.message === "string" ? error.message : ""
+  }`;
+  return /usage[\s_-]?limit|rate[\s_-]?limit|quota|too many requests|insufficient_quota|billing/i.test(text);
+}
+
+function describePhaseGuidance(goal: GoalCycleState): string {
+  switch (goal.phase) {
+    case "selecting_models":
+      return (
+        'Next: ask the user to select implementer and reviewer models in a single question tool call, then call ' +
+        'set_goal_cycle with models and phase "planning".'
+      );
+    case "planning":
+      return (
+        "Next: inspect the code read-only, present a concise plan with acceptance criteria and verification commands, " +
+        'call set_goal_cycle with phase "awaiting_approval", and wait for explicit user approval.'
+      );
+    case "awaiting_approval":
+      return (
+        "Waiting for explicit user approval. Do not implement or spawn implementers until the user approves; then " +
+        "call approve_goal_cycle_plan."
+      );
+    case "implementing":
+    case "verifying":
+    case "reviewing":
+      return (
+        "The plan is approved. Continue the implement → verify → review → fix cycle and call record_goal_cycle with " +
+        "the cycle results."
+      );
+    default:
+      return "Continue the goal cycle from this state.";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plugin setup
+// ---------------------------------------------------------------------------
+
+export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
+  const options: GoalCycleOptions = parseGoalCycleOptions(ctx.options);
+  const storage: StorageLike = {
+    get: (key) => ctx.storage.get(key),
+    set: async (key, value) => {
+      await ctx.storage.set(key, value as Parameters<typeof ctx.storage.set>[1]);
+    },
+    remove: (key) => ctx.storage.remove(key),
+  };
+  const clock = (): number => Date.now();
+
+  const tracked = new Map<string, TrackedSession>();
+  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Sessions with a continuation currently in flight (guards against duplicate continuations). */
+  const continuing = new Set<string>();
+  const registrations: Disposable[] = [];
+  let rpcRegistration: RpcRegistration<typeof GoalCycleRpc> | null = null;
+
+  function track<T extends Disposable>(registration: T): T {
+    registrations.push(registration);
+    return registration;
+  }
+
+  function ensureTracked(sessionID: string): TrackedSession {
+    let entry = tracked.get(sessionID);
+    if (!entry) {
+      entry = { busy: false, retryPending: false };
+      tracked.set(sessionID, entry);
+    }
+    return entry;
+  }
+
+  function cancelTimer(sessionID: string): void {
+    const timer = timers.get(sessionID);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timers.delete(sessionID);
+    }
+  }
+
+  async function emitUpdated(sessionID: string, goal: GoalCycleState | null): Promise<void> {
+    if (!rpcRegistration) return;
+    try {
+      await rpcRegistration.events.emit("updated", { sessionID, goal });
+    } catch {
+      // The RPC event bus is best effort; state is already persisted.
+    }
+  }
+
+  function instructionsEntry(): InstructionsEntryApi | undefined {
+    const session = ctx.session as unknown as { instructions?: { entry?: InstructionsEntryApi } };
+    return session.instructions?.entry;
+  }
+
+  async function syncInstructions(sessionID: string, goal: GoalCycleState | null): Promise<void> {
+    const entry = instructionsEntry();
+    if (!entry) return;
+    try {
+      if (shouldHaveInstructions(goal)) {
+        if (entry.put) {
+          await entry.put({ sessionID, key: INSTRUCTIONS_KEY, value: formatInstructions(goal) });
+        }
+      } else if (entry.remove) {
+        await entry.remove({ sessionID, key: INSTRUCTIONS_KEY });
+      }
+    } catch {
+      // Instruction sync must never break a goal state transition.
+    }
+  }
+
+  /** Sync session instructions and publish the RPC `updated` event after every state change. */
+  async function publish(sessionID: string, goal: GoalCycleState | null): Promise<void> {
+    await syncInstructions(sessionID, goal);
+    await emitUpdated(sessionID, goal);
+  }
+
+  async function resolveAgent(sessionID: string): Promise<string | undefined> {
+    const cached = tracked.get(sessionID)?.agent;
+    if (cached) return cached;
+    try {
+      const info = (await ctx.session.get({ sessionID })) as unknown;
+      const agent = isRecord(info) ? info.agent : undefined;
+      if (typeof agent === "string" && agent) {
+        ensureTracked(sessionID).agent = agent;
+        return agent;
+      }
+    } catch {
+      // Session lookup is best effort; an unknown agent is treated as unrestricted.
+    }
+    return undefined;
+  }
+
+  function isRestrictedAgent(agent: string | undefined): boolean {
+    if (!agent) return false;
+    if (options.allowGoalExecutionFromPlan) return false;
+    return options.restrictedAgents.includes(agent);
+  }
+
+  function restrictedAgentMessage(agent: string): string {
+    return (
+      `Goal cycles cannot run from the restricted "${agent}" agent while allow_goal_execution_from_plan is false. ` +
+      'Switch to an execution agent (for example "build") before starting, resuming, or continuing a goal cycle.'
+    );
+  }
+
+  function continuationDelayMs(): number {
+    return Math.max(0, Math.round(options.minContinueIntervalSeconds * 1000));
+  }
+
+  async function sendPromptBestEffort(sessionID: string, text: string): Promise<boolean> {
+    try {
+      await ctx.session.prompt({ sessionID, text, delivery: "queue" });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // -- auto-continuation -----------------------------------------------------
+
+  function scheduleContinuation(sessionID: string, delayMs: number): void {
+    cancelTimer(sessionID);
+    const timer = setTimeout(() => {
+      timers.delete(sessionID);
+      void runContinuation(sessionID).catch(() => undefined);
+    }, Math.max(0, delayMs));
+    timers.set(sessionID, timer);
+  }
+
+  /** True while the session is executing or waiting on a scheduled retry; continuation must wait. */
+  function isSessionBusyForContinuation(sessionID: string): boolean {
+    const entry = tracked.get(sessionID);
+    return Boolean(entry?.busy || entry?.retryPending);
+  }
+
+  async function pauseForDecision(
+    goal: GoalCycleState,
+    decision: Extract<ContinuationDecision, { action: "pause" }>,
+    now: number,
+  ): Promise<void> {
+    transitionGoalStatus(goal, decision.status, {
+      stopReason: decision.stopReason,
+      type: decision.status === "budgetLimited" ? "budget_limited" : "paused",
+      detail: decision.detail,
+      now,
+    });
+    cancelTimer(goal.sessionID);
+    await saveGoal(storage, goal);
+    await publish(goal.sessionID, goal);
+    await sendPromptBestEffort(goal.sessionID, formatWrapUpPrompt(goal, decision.wrapUp, options.commandName));
+  }
+
+  async function handleExecutionSucceeded(sessionID: string): Promise<void> {
+    cancelTimer(sessionID);
+    if (!options.autoContinue) return;
+    const goal = await loadGoal(storage, sessionID);
+    if (!goal || goal.status !== "active") return;
+    if (!goal.plan.approved || !isContinuablePhase(goal.phase)) return;
+    applyOptionLimits(goal, options);
+    const agent = await resolveAgent(sessionID);
+    if (isRestrictedAgent(agent)) return;
+
+    const now = clock();
+    accountContinuationProgress(goal);
+    const decision = evaluateAutoContinuation(goal, options, now);
+    if (decision.action === "skip") return;
+    if (decision.action === "pause") {
+      await pauseForDecision(goal, decision, now);
+      return;
+    }
+    // Persist the no-progress accounting without touching `updatedAt` (which tracks goal progress).
+    await saveGoal(storage, goal);
+    scheduleContinuation(sessionID, continuationDelayMs());
+  }
+
+  async function runContinuation(sessionID: string): Promise<void> {
+    if (!options.autoContinue) return;
+    if (continuing.has(sessionID)) return;
+    if (isSessionBusyForContinuation(sessionID)) return;
+    continuing.add(sessionID);
+    try {
+      const goal = await loadGoal(storage, sessionID);
+      if (!goal || goal.status !== "active") return;
+      // Re-check after the async load: an execution may have started or scheduled a retry meanwhile.
+      if (isSessionBusyForContinuation(sessionID)) return;
+      applyOptionLimits(goal, options);
+      const agent = await resolveAgent(sessionID);
+      if (isRestrictedAgent(agent)) return;
+      // Re-check again after the async agent lookup before stamping or sending anything.
+      if (isSessionBusyForContinuation(sessionID)) return;
+      if (!goal.plan.approved || !isContinuablePhase(goal.phase)) return;
+
+      const now = clock();
+      const decision = evaluateAutoContinuation(goal, options, now);
+      if (decision.action === "skip") return;
+      if (decision.action === "pause") {
+        await pauseForDecision(goal, decision, now);
+        return;
+      }
+
+      const text = formatContinuationPrompt(goal);
+      const stamp = { autoTurns: goal.autoTurns, lastContinuationAt: goal.lastContinuationAt };
+      stampContinuationSent(goal, now);
+      await saveGoal(storage, goal);
+      await publish(sessionID, goal);
+      try {
+        await ctx.session.prompt({ sessionID, text, delivery: "queue" });
+        // The goal may have been paused, stopped, cleared, or replaced while the prompt was in flight:
+        // reload and never write the in-memory `goal` back over newer state.
+        const current = await loadGoal(storage, sessionID);
+        if (!current || current.id !== goal.id || current.status !== "active") return;
+        if (current.continuationFailures !== 0) {
+          current.continuationFailures = 0;
+          await saveGoal(storage, current);
+        }
+      } catch {
+        const current = await loadGoal(storage, sessionID);
+        if (!current || current.id !== goal.id || current.status !== "active") return;
+        restoreContinuationStamp(current, stamp);
+        current.continuationFailures += 1;
+        if (current.continuationFailures >= current.maxPromptFailures) {
+          transitionGoalStatus(current, "paused", {
+            stopReason: "continuation_failed",
+            type: "paused",
+            detail: `Continuation prompt failed ${current.continuationFailures} time(s)`,
+            now,
+          });
+          await saveGoal(storage, current);
+          await publish(sessionID, current);
+        } else {
+          await saveGoal(storage, current);
+          await publish(sessionID, current);
+          scheduleContinuation(sessionID, continuationDelayMs());
+        }
+      }
+    } finally {
+      continuing.delete(sessionID);
+    }
+  }
+
+  async function handleExecutionFailed(sessionID: string, error: unknown): Promise<void> {
+    if (!isUsageLimitError(error)) return;
+    const goal = await loadGoal(storage, sessionID);
+    if (!goal || goal.status !== "active") return;
+    cancelTimer(sessionID);
+    const now = clock();
+    const message = isRecord(error) && typeof error.message === "string" ? error.message : "usage or rate limit reached";
+    transitionGoalStatus(goal, "usageLimited", {
+      stopReason: "usage_limit",
+      type: "usage_limited",
+      detail: `Usage or rate limit reached: ${truncateLine(message, 200)}`,
+      now,
+    });
+    await saveGoal(storage, goal);
+    await publish(sessionID, goal);
+  }
+
+  async function handleExecutionInterrupted(sessionID: string, reason: string): Promise<void> {
+    cancelTimer(sessionID);
+    if (reason === "superseded") return; // The user sent a new message; keep the goal active.
+    const goal = await loadGoal(storage, sessionID);
+    if (!goal || goal.status !== "active") return;
+    const now = clock();
+    if (reason === "user") {
+      // Reopenable cancellation: keep the phase so `/goal-cycle resume` continues where the user stopped.
+      transitionGoalStatus(goal, "cancelled", {
+        stopReason: "interrupted",
+        type: "interrupted",
+        detail: "Interrupted by the user",
+        now,
+      });
+      await saveGoal(storage, goal);
+      await publish(sessionID, goal);
+      return;
+    }
+    if (reason === "shutdown" || reason === "inactivity") {
+      transitionGoalStatus(goal, "paused", {
+        stopReason: reason,
+        type: "paused",
+        detail: `Session interrupted (${reason})`,
+        now,
+      });
+      await saveGoal(storage, goal);
+      await publish(sessionID, goal);
+    }
+  }
+
+  async function handleSessionDeleted(sessionID: string): Promise<void> {
+    cancelTimer(sessionID);
+    tracked.delete(sessionID);
+    await clearSessionStorage(storage, sessionID);
+    await emitUpdated(sessionID, null);
+  }
+
+  async function handleEvent(event: GoalCycleEvent): Promise<void> {
+    switch (event.type) {
+      case "session.agent.selected": {
+        const entry = ensureTracked(event.data.sessionID);
+        entry.agent = event.data.agent;
+        return;
+      }
+      case "session.execution.started": {
+        const entry = ensureTracked(event.data.sessionID);
+        entry.busy = true;
+        entry.retryPending = false;
+        cancelTimer(event.data.sessionID);
+        return;
+      }
+      case "session.execution.succeeded": {
+        const entry = ensureTracked(event.data.sessionID);
+        entry.busy = false;
+        entry.retryPending = false;
+        await handleExecutionSucceeded(event.data.sessionID);
+        return;
+      }
+      case "session.execution.failed": {
+        const entry = ensureTracked(event.data.sessionID);
+        entry.busy = false;
+        await handleExecutionFailed(event.data.sessionID, event.data.error);
+        return;
+      }
+      case "session.execution.interrupted": {
+        const entry = ensureTracked(event.data.sessionID);
+        entry.busy = false;
+        entry.retryPending = false;
+        await handleExecutionInterrupted(event.data.sessionID, event.data.reason);
+        return;
+      }
+      case "session.retry.scheduled": {
+        // A retry is pending for this execution: remember it and never race it with a continuation timer.
+        const entry = ensureTracked(event.data.sessionID);
+        entry.retryPending = true;
+        entry.lastRetryAt = typeof event.data.at === "number" ? event.data.at : clock();
+        cancelTimer(event.data.sessionID);
+        return;
+      }
+      case "session.deleted": {
+        await handleSessionDeleted(event.data.sessionID);
+        return;
+      }
+    }
+  }
+
+  // -- commands --------------------------------------------------------------
+
+  async function reply(invocation: CommandInvocation, text: string): Promise<void> {
+    await ctx.session.prompt({
+      ...invocation.prompt,
+      sessionID: invocation.sessionID,
+      text,
+      delivery: invocation.delivery,
+    });
+  }
+
+  function helpText(): string {
+    const name = options.commandName;
+    return [
+      `Goal cycle commands (/${name}):`,
+      `- /${name} — show the current goal cycle status`,
+      `- /${name} <objective> — start a new goal cycle`,
+      `- /${name} edit <objective> — update the objective and reset plan approval`,
+      `- /${name} replace <objective> — archive/cancel the current goal and start a new one`,
+      `- /${name} history — show the current and archived goal cycles`,
+      `- /${name} pause | resume | stop | clear`,
+      "Standalone commands: /pause_goal_cycle, /resume_goal_cycle",
+    ].join("\n");
+  }
+
+  async function pauseFromCommand(invocation: CommandInvocation, reason: string): Promise<void> {
+    const sessionID = invocation.sessionID;
+    const result = await pauseGoalCycle(storage, { sessionID, reason, options, now: clock() });
+    cancelTimer(sessionID);
+    if (!result.goal) {
+      await reply(invocation, "There is no goal cycle to pause for this session.");
+      return;
+    }
+    if (!result.changed) {
+      await reply(
+        invocation,
+        `The goal cycle is already ${result.goal.status}${
+          result.goal.stopReason ? ` (reason: ${result.goal.stopReason})` : ""
+        }. Acknowledge this in one line; do not start new work on the goal.`,
+      );
+      return;
+    }
+    await publish(sessionID, result.goal);
+    await reply(
+      invocation,
+      `The goal cycle was paused (reason: ${result.goal.stopReason}). Acknowledge this to the user in one line and wait ` +
+        "for them; do not start new work on the goal.",
+    );
+  }
+
+  async function resumeFromCommand(invocation: CommandInvocation): Promise<void> {
+    const sessionID = invocation.sessionID;
+    cancelTimer(sessionID);
+    const agent = await resolveAgent(sessionID);
+    if (isRestrictedAgent(agent)) {
+      await reply(invocation, restrictedAgentMessage(agent ?? "plan"));
+      return;
+    }
+    const existing = await loadGoal(storage, sessionID);
+    if (!existing) {
+      await reply(
+        invocation,
+        `There is no goal cycle to resume for this session. Start one with \`/${options.commandName} <objective>\`.`,
+      );
+      return;
+    }
+    if (existing.status === "active") {
+      const text =
+        existing.plan.approved && isContinuablePhase(existing.phase)
+          ? `The goal cycle is already active.\n\n${formatContinuationPrompt(existing)}`
+          : `The goal cycle is already active (phase ${existing.phase}). Read the goal state with get_goal_cycle and continue the workflow from there.`;
+      await publish(sessionID, existing);
+      await reply(invocation, text);
+      return;
+    }
+    try {
+      const goal = await resumeGoalCycle(storage, { sessionID, options, now: clock() });
+      await publish(sessionID, goal);
+      if (goal.plan.approved && isContinuablePhase(goal.phase)) {
+        await reply(invocation, `The goal cycle was resumed.\n\n${formatContinuationPrompt(goal)}`);
+      } else {
+        await reply(
+          invocation,
+          `The goal cycle was resumed (phase ${goal.phase}). Read get_goal_cycle; if the phase is planning or ` +
+            "awaiting_approval, present the plan and wait for explicit user approval before calling approve_goal_cycle_plan.",
+        );
+      }
+    } catch (error) {
+      if (error instanceof GoalCycleError) {
+        await reply(invocation, error.message);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function stopFromCommand(invocation: CommandInvocation): Promise<void> {
+    const sessionID = invocation.sessionID;
+    const result = await stopGoalCycle(storage, { sessionID, reason: "user_stopped", options, now: clock() });
+    cancelTimer(sessionID);
+    if (!result.goal) {
+      await reply(invocation, "There is no goal cycle to stop for this session.");
+      return;
+    }
+    if (!result.changed) {
+      await reply(invocation, `The goal cycle is already ${result.goal.status}. Acknowledge this in one line.`);
+      return;
+    }
+    await publish(sessionID, result.goal);
+    await reply(
+      invocation,
+      "The goal cycle was stopped (cancelled) and recorded. Acknowledge this to the user in one line and do not " +
+        "continue work on the goal unless the user starts a new one.",
+    );
+  }
+
+  async function clearFromCommand(invocation: CommandInvocation): Promise<void> {
+    const sessionID = invocation.sessionID;
+    const result: ClearGoalCycleResult = await clearGoalCycle(storage, { sessionID, now: clock() });
+    cancelTimer(sessionID);
+    await publish(sessionID, null);
+    await reply(
+      invocation,
+      result.cleared
+        ? "The active goal cycle was archived and cleared. Acknowledge this to the user in one line."
+        : "There is no active goal cycle to clear for this session.",
+    );
+  }
+
+  async function editFromCommand(invocation: CommandInvocation, rawObjective: string): Promise<void> {
+    const sessionID = invocation.sessionID;
+    cancelTimer(sessionID);
+    const existing = await loadGoal(storage, sessionID);
+    if (!existing) {
+      await reply(
+        invocation,
+        `There is no goal cycle to edit for this session. Start one with \`/${options.commandName} <objective>\`.`,
+      );
+      return;
+    }
+    try {
+      const goal = await setGoalCycle(storage, { sessionID, objective: rawObjective, options, now: clock() });
+      if (goal.objective === existing.objective) {
+        await reply(
+          invocation,
+          "The goal objective is unchanged, so plan approval was not reset " +
+            `(approved: ${goal.plan.approved ? "yes" : "no"}, phase: ${goal.phase}, cycle: ${goal.cycle}). ` +
+            "Continue from the current state, or pass a different objective to reset the plan.\n\n" +
+            `Objective: ${goal.objective}`,
+        );
+        return;
+      }
+      await publish(sessionID, goal);
+      await reply(
+        invocation,
+        "The goal objective was updated and plan approval was reset. Re-inspect the code (read-only), present an " +
+          'updated plan for explicit approval, record phase "awaiting_approval" with set_goal_cycle, then call ' +
+          "approve_goal_cycle_plan once the user approves.\n\n" +
+          `New objective: ${goal.objective}`,
+      );
+    } catch (error) {
+      if (error instanceof GoalCycleError) {
+        await reply(invocation, error.message);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function startFromCommand(invocation: CommandInvocation, rawObjective: string, replace: boolean): Promise<void> {
+    const sessionID = invocation.sessionID;
+    const agent = await resolveAgent(sessionID);
+    if (isRestrictedAgent(agent)) {
+      await reply(invocation, restrictedAgentMessage(agent ?? "plan"));
+      return;
+    }
+    const existing = await loadGoal(storage, sessionID);
+    if (!replace && existing && !isClosedStatus(existing.status)) {
+      const name = options.commandName;
+      await reply(
+        invocation,
+        `An active goal cycle already exists for this session (status: ${existing.status}, phase: ${existing.phase}): ` +
+          `"${truncateLine(existing.objective, 200)}". Use \`/${name} replace <objective>\` to replace it, ` +
+          `\`/${name} edit <objective>\` to update it, or \`/${name} clear\` to archive and clear it.`,
+      );
+      return;
+    }
+    try {
+      const objective = validateObjective(rawObjective, options.maxObjectiveChars);
+      const goal = await startGoalCycle(storage, {
+        sessionID,
+        objective,
+        options,
+        now: clock(),
+        archiveReason: existing && !isClosedStatus(existing.status) ? "replaced" : "new_goal",
+      });
+      cancelTimer(sessionID);
+      await publish(sessionID, goal);
+      await reply(invocation, formatCoordinatorInstructions(goal.objective, { commandName: options.commandName }));
+    } catch (error) {
+      if (error instanceof GoalCycleError) {
+        await reply(invocation, error.message);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  async function handleGoalCycleCommand(invocation: CommandInvocation): Promise<void> {
+    const parsed = parseGoalCycleCommand(invocation.prompt?.text ?? "", options.commandName);
+    const sessionID = invocation.sessionID;
+    switch (parsed.kind) {
+      case "status": {
+        const goal = await loadGoal(storage, sessionID);
+        if (!goal) {
+          await reply(
+            invocation,
+            `No goal cycle is recorded for this session. Use \`/${options.commandName} <objective>\` to start one.`,
+          );
+          return;
+        }
+        await reply(
+          invocation,
+          `${formatGoalCycleStatus(goal, clock())}\n\nReport this goal-cycle status to the user concisely. Do not start new work unless the user asks.`,
+        );
+        return;
+      }
+      case "history": {
+        const { current, archived } = await loadSessionState(storage, sessionID);
+        await reply(
+          invocation,
+          `${formatGoalCycleHistory(current, archived, clock())}\n\nSummarize this goal-cycle history for the user concisely.`,
+        );
+        return;
+      }
+      case "pause":
+        await pauseFromCommand(invocation, "user_paused");
+        return;
+      case "resume":
+        await resumeFromCommand(invocation);
+        return;
+      case "stop":
+        await stopFromCommand(invocation);
+        return;
+      case "clear":
+        await clearFromCommand(invocation);
+        return;
+      case "edit":
+        await editFromCommand(invocation, parsed.objective);
+        return;
+      case "replace":
+        await startFromCommand(invocation, parsed.objective, true);
+        return;
+      case "start":
+        await startFromCommand(invocation, parsed.objective, false);
+        return;
+      case "help":
+        await reply(invocation, `Show this goal-cycle command reference to the user:\n\n${helpText()}`);
+        return;
+      case "invalid":
+        await reply(invocation, `${parsed.message}\n\n${helpText()}`);
+        return;
+    }
+  }
+
+  // -- tools -----------------------------------------------------------------
+
+  function toolSession(context: ToolContext): string {
+    return String(context.sessionID);
+  }
+
+  const toolRegistration = await ctx.tool.transform((editor) => {
+    editor.add({
+      name: "get_goal_cycle",
+      description:
+        "Read the current goal-cycle state for this session: objective, status, phase, cycle number, approved plan " +
+        "criteria, verification commands, selected models, implementer session IDs, and the latest cycle record. " +
+        "Use it after compaction or before resuming work.",
+      input: NO_ARGS_SCHEMA,
+      execute: async (_input, context) => {
+        const sessionID = toolSession(context);
+        const goal = await loadGoal(storage, sessionID);
+        return {
+          content: formatGoalCycleStatus(goal, clock()),
+          metadata: {
+            sessionID,
+            hasGoal: goal !== null,
+            status: goal?.status ?? null,
+            phase: goal?.phase ?? null,
+            cycle: goal?.cycle ?? 0,
+          },
+        };
+      },
+    });
+
+    editor.add({
+      name: "get_goal_cycle_history",
+      description:
+        "Read the goal-cycle history for this session: the current goal and all archived goal cycles (replaced, " +
+        "cleared, or superseded), newest first.",
+      input: NO_ARGS_SCHEMA,
+      execute: async (_input, context) => {
+        const sessionID = toolSession(context);
+        const { current, archived } = await loadSessionState(storage, sessionID);
+        return {
+          content: formatGoalCycleHistory(current, archived, clock()),
+          metadata: { sessionID, hasCurrent: current !== null, archivedCount: archived.length },
+        };
+      },
+    });
+
+    editor.add({
+      name: "set_goal_cycle",
+      description:
+        "Create or update the goal cycle for this session: set/update the objective, record the selected implementer " +
+        "and reviewer models (or skipReview), and advance the workflow phase (selecting_models → planning → " +
+        "awaiting_approval). Changing the objective resets plan approval. Phases implementing/verifying/reviewing " +
+        "require an approved plan (use approve_goal_cycle_plan).",
+      input: {
+        type: "object",
+        properties: {
+          objective: {
+            type: "string",
+            description:
+              "Goal objective. Required when starting a goal from this tool; changing it resets plan approval and returns the phase to planning.",
+          },
+          implementers: {
+            type: "array",
+            items: { type: "string" },
+            description: "Implementer model names chosen by the user.",
+          },
+          reviewers: {
+            type: "array",
+            items: { type: "string" },
+            description: "Reviewer model names chosen by the user.",
+          },
+          skipReview: {
+            type: "boolean",
+            description: "True only when the user explicitly asked to run without independent reviewers.",
+          },
+          phase: {
+            type: "string",
+            enum: [...SETTABLE_PHASES],
+            description: "Workflow phase to record.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "set_goal_cycle");
+        const objective = optionalString(args, "objective", "set_goal_cycle");
+        const implementers = optionalStringArray(args, "implementers", "set_goal_cycle");
+        const reviewers = optionalStringArray(args, "reviewers", "set_goal_cycle");
+        const skipReview = optionalBoolean(args, "skipReview", "set_goal_cycle");
+        const phase = optionalEnum(args, "phase", SETTABLE_PHASES, "set_goal_cycle");
+        const goal = await setGoalCycle(storage, {
+          sessionID,
+          objective,
+          models: { implementers, reviewers, skipReview },
+          phase,
+          options,
+          now: clock(),
+        });
+        await publish(sessionID, goal);
+        return {
+          content: `Goal cycle state updated (status: ${goal.status}, phase: ${goal.phase}, cycle: ${goal.cycle}). ${describePhaseGuidance(goal)}`,
+          metadata: { sessionID, status: goal.status, phase: goal.phase, cycle: goal.cycle },
+        };
+      },
+    });
+
+    editor.add({
+      name: "approve_goal_cycle_plan",
+      description:
+        "Record the user-approved plan and move the goal to phase implementing. Call only after the user explicitly " +
+        "approves the presented plan. Provide the observable acceptance criteria (the exit gate), the exact " +
+        "verification commands, and a short plan summary.",
+      input: {
+        type: "object",
+        properties: {
+          criteria: {
+            type: "array",
+            items: { type: "string" },
+            description: "Observable, testable acceptance criteria that define done (the exit gate).",
+          },
+          verificationCommands: {
+            type: "array",
+            items: { type: "string" },
+            description: "Exact commands to run after each implementation or fix pass.",
+          },
+          summary: { type: "string", description: "Short summary of the approved plan." },
+        },
+        required: ["criteria"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "approve_goal_cycle_plan");
+        const criteria = optionalStringArray(args, "criteria", "approve_goal_cycle_plan");
+        if (criteria === undefined) {
+          throw new GoalCycleError(
+            "invalid",
+            "approve_goal_cycle_plan requires a criteria array of acceptance criteria.",
+          );
+        }
+        const goal = await approveGoalPlan(storage, {
+          sessionID,
+          criteria,
+          verificationCommands: optionalStringArray(args, "verificationCommands", "approve_goal_cycle_plan"),
+          summary: optionalString(args, "summary", "approve_goal_cycle_plan"),
+          options,
+          now: clock(),
+        });
+        await publish(sessionID, goal);
+        return {
+          content:
+            `Plan approved and recorded (${goal.plan.criteria.length} acceptance criteria, ` +
+            `${goal.plan.verificationCommands.length} verification commands). Phase is now "implementing" at cycle ` +
+            `${goal.cycle}. Start Cycle 1: spawn the implementer subagent(s) for the approved plan, run the integrated ` +
+            "verification commands yourself, launch fresh reviewer subagent(s) unless skipReview is true, reconcile " +
+            "the findings, then call record_goal_cycle.",
+          metadata: { sessionID, phase: goal.phase, criteria: goal.plan.criteria.length },
+        };
+      },
+    });
+
+    editor.add({
+      name: "record_goal_cycle",
+      description:
+        "Record one implement → verify → review cycle: summary, whether integrated verification passed, " +
+        "verification results, the number of confirmed unresolved material review issues, any persistent blockers, " +
+        "and implementer subagent session IDs. Cycle numbers increment automatically. Two consecutive cycles with " +
+        "the same blocker/check failure without meaningful reduction pause the goal as a stuck loop.",
+      input: {
+        type: "object",
+        properties: {
+          summary: { type: "string", description: "What changed in this cycle." },
+          checksPassed: {
+            type: "boolean",
+            description: "True only when every integrated verification command passed.",
+          },
+          verificationSummary: {
+            type: "string",
+            description: "Concise verification results: commands run and their outcomes.",
+          },
+          materialIssues: {
+            type: "integer",
+            minimum: 0,
+            description: "Count of confirmed, unresolved material review findings after reconciling reviewers.",
+          },
+          blockers: {
+            type: "array",
+            items: { type: "string" },
+            description: "Persistent blockers or failing checks that remain.",
+          },
+          implementerSessions: {
+            type: "object",
+            additionalProperties: { type: "string" },
+            description: "Map of role or model to the implementer subagent sessionID used in this cycle.",
+          },
+          cycle: {
+            type: "integer",
+            minimum: 1,
+            description: "Optional explicit cycle number; defaults to the next cycle.",
+          },
+        },
+        required: ["summary", "checksPassed"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "record_goal_cycle");
+        const result = await recordGoalCycle(storage, {
+          sessionID,
+          cycle: optionalInteger(args, "cycle", "record_goal_cycle"),
+          summary: requireString(args, "summary", "record_goal_cycle"),
+          checksPassed: requireBoolean(args, "checksPassed", "record_goal_cycle"),
+          verificationSummary: optionalString(args, "verificationSummary", "record_goal_cycle"),
+          materialIssues: optionalInteger(args, "materialIssues", "record_goal_cycle"),
+          blockers: optionalStringArray(args, "blockers", "record_goal_cycle"),
+          implementerSessions: optionalSessionMap(args, "implementerSessions", "record_goal_cycle"),
+          options,
+          now: clock(),
+        });
+        await publish(sessionID, result.goal);
+        const record = result.cycleRecord;
+        let content =
+          `Recorded cycle ${record.cycle}: checks ${record.checksPassed ? "passed" : "failed"}, ` +
+          `${record.materialIssues} material issue(s), ${record.blockers.length} blocker(s).`;
+        if (result.warnings.length > 0) content += `\n\n${result.warnings.join("\n")}`;
+        if (!result.stuck && result.goal.status === "active" && isExitGateMet(result.goal)) {
+          content +=
+            '\n\nAll exit-gate conditions look satisfied. Call complete_goal_cycle with status "complete" and concrete ' +
+            "evidence (or keep cycling if any acceptance criterion is still unproven).";
+        }
+        return {
+          content,
+          metadata: {
+            sessionID,
+            status: result.goal.status,
+            phase: result.goal.phase,
+            cycle: result.goal.cycle,
+            stuck: result.stuck,
+            checksPassed: record.checksPassed,
+          },
+        };
+      },
+    });
+
+    editor.add({
+      name: "update_goal_cycle_status",
+      description:
+        "Pause the goal cycle while waiting on the user or blocked (action pause, default reason awaiting_user), " +
+        "resume a paused/interrupted/limited goal (action resume), and/or update the workflow phase. Resuming is " +
+        "refused from restricted agents such as plan.",
+      input: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["pause", "resume"],
+            description: "pause the goal, or resume a paused/interrupted/limited goal.",
+          },
+          reason: {
+            type: "string",
+            description: 'Reason recorded with pause (default "awaiting_user").',
+          },
+          phase: {
+            type: "string",
+            enum: [...SETTABLE_PHASES],
+            description: "Optional workflow phase update.",
+          },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "update_goal_cycle_status");
+        const action = optionalEnum(args, "action", ["pause", "resume"] as const, "update_goal_cycle_status");
+        const reason = optionalString(args, "reason", "update_goal_cycle_status");
+        const phase = optionalEnum(args, "phase", SETTABLE_PHASES, "update_goal_cycle_status");
+        if (!action && !phase) {
+          throw new GoalCycleError(
+            "invalid",
+            'update_goal_cycle_status requires an "action" ("pause" or "resume") and/or a "phase".',
+          );
+        }
+        if (action === "resume") {
+          const agent = String(context.agent);
+          if (isRestrictedAgent(agent)) {
+            throw new GoalCycleError("restricted", restrictedAgentMessage(agent));
+          }
+        }
+        const messages: string[] = [];
+        let goal: GoalCycleState | null = null;
+        if (action === "pause") {
+          const result = await pauseGoalCycle(storage, {
+            sessionID,
+            reason: reason ?? "awaiting_user",
+            options,
+            now: clock(),
+          });
+          cancelTimer(sessionID);
+          goal = result.goal;
+          if (!goal) {
+            throw new GoalCycleError("not_found", "No goal cycle exists for this session.");
+          }
+          messages.push(
+            result.changed
+              ? `Goal paused (reason: ${goal.stopReason}). Wait for the user's direction before resuming.`
+              : `Goal is already ${goal.status}${goal.stopReason ? ` (reason: ${goal.stopReason})` : ""}.`,
+          );
+        }
+        if (action === "resume") {
+          goal = await resumeGoalCycle(storage, { sessionID, options, now: clock() });
+          cancelTimer(sessionID);
+          messages.push(
+            goal.plan.approved && isContinuablePhase(goal.phase)
+              ? `Goal resumed (phase: ${goal.phase}, cycle: ${goal.cycle}). Continue the implement → verify → review → fix cycle now.`
+              : `Goal resumed (phase: ${goal.phase}). Follow the workflow for this phase.`,
+          );
+        }
+        if (phase !== undefined) {
+          goal = await setGoalCycle(storage, { sessionID, phase, options, now: clock() });
+          messages.push(`Phase set to ${goal.phase}. ${describePhaseGuidance(goal)}`);
+        }
+        if (goal) await publish(sessionID, goal);
+        return {
+          content: messages.join(" "),
+          metadata: {
+            sessionID,
+            status: goal?.status ?? null,
+            phase: goal?.phase ?? null,
+            cycle: goal?.cycle ?? 0,
+          },
+        };
+      },
+    });
+
+    editor.add({
+      name: "complete_goal_cycle",
+      description:
+        'Close the goal cycle. status "complete" requires an approved plan, at least one recorded cycle, a latest ' +
+        "cycle whose verification checks passed, zero unresolved material review issues (unless review was explicitly " +
+        'skipped), and non-empty evidence; every unmet condition is reported. status "unmet" requires a non-empty blocker.',
+      input: {
+        type: "object",
+        properties: {
+          status: {
+            type: "string",
+            enum: ["complete", "unmet"],
+            description: '"complete" only when every exit-gate condition holds; "unmet" when a blocker prevents completion.',
+          },
+          evidence: {
+            type: "string",
+            description:
+              'Concrete completion evidence for status "complete": verification results, review outcome, and acceptance-criteria coverage.',
+          },
+          blocker: {
+            type: "string",
+            description: 'What blocks the goal. Required for status "unmet".',
+          },
+        },
+        required: ["status"],
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "complete_goal_cycle");
+        const status = optionalEnum(args, "status", ["complete", "unmet"] as const, "complete_goal_cycle");
+        if (!status) {
+          throw new GoalCycleError("invalid", 'complete_goal_cycle requires status "complete" or "unmet".');
+        }
+        const evidence = optionalString(args, "evidence", "complete_goal_cycle");
+        const blocker = optionalString(args, "blocker", "complete_goal_cycle");
+        const goal = await completeGoalCycle(storage, {
+          sessionID,
+          status,
+          evidence,
+          blocker,
+          options,
+          now: clock(),
+        });
+        cancelTimer(sessionID);
+        await publish(sessionID, goal);
+        const content =
+          status === "complete"
+            ? "Goal cycle completed and closed; completion evidence recorded. Deliver the final summary to the user: " +
+              "outcome, total cycles completed, files changed, verification commands and results, key issues caught and " +
+              "fixed by review, and residual risks or follow-ups."
+            : `Goal cycle closed as unmet. Blocker recorded: ${goal.blocker}. Report the blocker and remaining work to the user.`;
+        return {
+          content,
+          metadata: { sessionID, status: goal.status, phase: goal.phase, cycle: goal.cycle },
+        };
+      },
+    });
+
+    editor.add({
+      name: "stop_goal_cycle",
+      description:
+        "Cancel the active goal cycle (terminal status cancelled). Use only when the user asks to stop the goal.",
+      input: {
+        type: "object",
+        properties: {
+          reason: { type: "string", description: 'Reason recorded with the cancellation (default "user_stopped").' },
+        },
+        additionalProperties: false,
+      },
+      execute: async (input, context) => {
+        const sessionID = toolSession(context);
+        const args = requireRecord(input, "stop_goal_cycle");
+        const result = await stopGoalCycle(storage, {
+          sessionID,
+          reason: optionalString(args, "reason", "stop_goal_cycle") ?? "user_stopped",
+          options,
+          now: clock(),
+        });
+        cancelTimer(sessionID);
+        if (!result.goal) {
+          return { content: "No goal cycle exists for this session.", metadata: { sessionID, changed: false } };
+        }
+        if (result.changed) await publish(sessionID, result.goal);
+        return {
+          content: result.changed
+            ? `Goal cycle stopped (cancelled, reason: ${result.goal.stopReason}). Do not continue work on the goal unless the user starts a new one.`
+            : `Goal cycle is already ${result.goal.status}; nothing to stop.`,
+          metadata: { sessionID, status: result.goal.status, changed: result.changed },
+        };
+      },
+    });
+
+    editor.add({
+      name: "clear_goal_cycle",
+      description:
+        "Archive and clear the active goal cycle for this session (history is kept). Use only when the user asks to clear or reset the goal.",
+      input: NO_ARGS_SCHEMA,
+      execute: async (_input, context) => {
+        const sessionID = toolSession(context);
+        const result = await clearGoalCycle(storage, { sessionID, now: clock() });
+        cancelTimer(sessionID);
+        await publish(sessionID, null);
+        return {
+          content: result.cleared
+            ? "Goal cycle archived and cleared. There is no active goal cycle for this session now."
+            : "No goal cycle exists for this session; nothing to clear.",
+          metadata: { sessionID, cleared: result.cleared, archived: result.archived },
+        };
+      },
+    });
+  });
+
+  // -- RPC -------------------------------------------------------------------
+
+  rpcRegistration = await ctx.rpc.register(GoalCycleRpc, {
+    get: async (input) => {
+      const { sessionID } = input as { sessionID: string };
+      return { goal: await loadGoal(storage, sessionID) };
+    },
+    history: async (input) => {
+      const { sessionID } = input as { sessionID: string };
+      const { current, archived } = await loadSessionState(storage, sessionID);
+      return { current, archived };
+    },
+    pause: async (input) => {
+      const { sessionID, reason } = input as { sessionID: string; reason?: string };
+      const result = await pauseGoalCycle(storage, {
+        sessionID,
+        reason: reason ?? "user_paused",
+        options,
+        now: clock(),
+      });
+      cancelTimer(sessionID);
+      if (result.changed) await publish(sessionID, result.goal);
+      return { goal: result.goal };
+    },
+    resume: async (input) => {
+      const { sessionID } = input as { sessionID: string };
+      // RPC callers do not carry an agent identity; enforce the same Plan-mode restriction as commands/tools.
+      const agent = await resolveAgent(sessionID);
+      if (isRestrictedAgent(agent)) {
+        return { goal: await loadGoal(storage, sessionID), error: restrictedAgentMessage(agent ?? "plan") };
+      }
+      try {
+        const goal = await resumeGoalCycle(storage, { sessionID, options, now: clock() });
+        cancelTimer(sessionID);
+        await publish(sessionID, goal);
+        if (goal.plan.approved && isContinuablePhase(goal.phase)) {
+          scheduleContinuation(sessionID, 0);
+        }
+        return { goal };
+      } catch (error) {
+        if (error instanceof GoalCycleError) {
+          return { goal: await loadGoal(storage, sessionID), error: error.message };
+        }
+        throw error;
+      }
+    },
+    stop: async (input) => {
+      const { sessionID, reason } = input as { sessionID: string; reason?: string };
+      const result = await stopGoalCycle(storage, {
+        sessionID,
+        reason: reason ?? "user_stopped",
+        options,
+        now: clock(),
+      });
+      cancelTimer(sessionID);
+      if (result.changed) await publish(sessionID, result.goal);
+      return { goal: result.goal };
+    },
+    clear: async (input) => {
+      const { sessionID } = input as { sessionID: string };
+      const result = await clearGoalCycle(storage, { sessionID, now: clock() });
+      cancelTimer(sessionID);
+      await publish(sessionID, null);
+      return { cleared: result.cleared };
+    },
+  });
+  track(rpcRegistration);
+
+  // -- agents & commands -----------------------------------------------------
+
+  const agentRegistration = await ctx.agent.transform((editor) => {
+    if (!editor.get(IMPLEMENTER_AGENT_ID)) {
+      editor.update(IMPLEMENTER_AGENT_ID, (agent) => {
+        (agent as { name: string }).name = "Implementer";
+        agent.description = "Scoped code implementation and focused tests";
+        agent.mode = "subagent";
+        agent.system = IMPLEMENTER_SYSTEM_PROMPT;
+        agent.permissions.push({ action: "subagent", resource: "*", effect: "deny" });
+      });
+    }
+    if (!editor.get(REVIEWER_AGENT_ID)) {
+      editor.update(REVIEWER_AGENT_ID, (agent) => {
+        (agent as { name: string }).name = "Reviewer";
+        agent.description = "Independent read-only code review";
+        agent.mode = "subagent";
+        agent.system = REVIEWER_SYSTEM_PROMPT;
+        agent.permissions.push(
+          { action: "edit", resource: "*", effect: "deny" },
+          { action: "shell", resource: "*", effect: "deny" },
+          { action: "subagent", resource: "*", effect: "deny" },
+        );
+      });
+    }
+  });
+  track(agentRegistration);
+
+  if (options.registerCommand) {
+    const commandRegistration = await ctx.command.transform((editor) => {
+      editor.add({
+        name: options.commandName,
+        description:
+          "Goal-driven implement/verify/review loop with a durable exit gate: status, history, pause, resume, stop, " +
+          "clear, edit <objective>, replace <objective>, or <objective> to start a new goal cycle",
+        execute: (invocation) => handleGoalCycleCommand(invocation),
+      });
+      editor.add({
+        name: "pause_goal_cycle",
+        description: "Pause the active goal cycle for this session",
+        execute: (invocation) => pauseFromCommand(invocation, "user_paused"),
+      });
+      editor.add({
+        name: "resume_goal_cycle",
+        description: "Resume the paused or interrupted goal cycle for this session",
+        execute: (invocation) => resumeFromCommand(invocation),
+      });
+    });
+    track(commandRegistration);
+  }
+  track(toolRegistration);
+
+  // -- event loop ------------------------------------------------------------
+
+  const controller = new AbortController();
+  const consumeEvents = async (): Promise<void> => {
+    const stream = ctx.event.subscribe({ types: [...EVENT_TYPES], signal: controller.signal });
+    try {
+      for await (const event of stream) {
+        try {
+          await handleEvent(event as unknown as GoalCycleEvent);
+        } catch {
+          // A failing handler must never terminate the event loop.
+        }
+      }
+    } catch {
+      // The stream was aborted (plugin unload) or closed by the host.
+    }
+  };
+  void consumeEvents();
+
+  return async () => {
+    controller.abort();
+    for (const timer of timers.values()) clearTimeout(timer);
+    timers.clear();
+    const pending = registrations.splice(0, registrations.length);
+    for (const registration of pending) {
+      try {
+        await registration.dispose();
+      } catch {
+        // The host may have already disposed the registration.
+      }
+    }
+  };
+}
+
+export const goalCyclePlugin = Plugin.define({
+  id: PLUGIN_ID,
+  setup,
+});
+
+export default goalCyclePlugin;
+
+export { errorMessage };

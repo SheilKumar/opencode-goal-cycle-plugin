@@ -1,0 +1,22 @@
+# Dependencies
+/node_modules/
+
+# Build output
+/dist/
+/dist-test/
+
+# Packed tarballs
+/*.tgz
+
+# Test and coverage artifacts
+/coverage/
+*.tsbuildinfo
+
+# Python bytecode from release tooling
+__pycache__/
+*.pyc
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/

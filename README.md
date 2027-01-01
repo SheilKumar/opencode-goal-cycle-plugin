@@ -1,0 +1,237 @@
+# opencode-goal-cycle-plugin
+
+A standalone [OpenCode V2](https://opencode.ai/docs/build/plugins) plugin that runs a goal-driven
+coding loop: plan with the current session model, then cycle `implementer` and `reviewer` subagents
+(`implement → verify → review → fix`) until the goal is demonstrably accomplished or a guardrail
+pauses the loop for a user decision.
+
+It ports the `/goal-cycle` workflow into durable plugin state with:
+
+- **Durable per-session goal state** stored in `ctx.storage` under `session/<sessionID>/goal`, plus
+  an archive of prior goal cycles (newest 25) under `session/<sessionID>/archive`.
+- **Structured coordinator tools** so the model records model selection, plan approval, every
+  cycle, and completion through the plugin instead of free-form text.
+- **An enforced exit gate** on `complete_goal_cycle` (`status: "complete"`): approved plan, at
+  least one recorded cycle, latest checks passing, zero unresolved material review issues (unless
+  review was explicitly skipped), and non-empty evidence. Every unmet condition is reported.
+- **Stuck-loop guardrail**: two consecutive cycles with the same normalized blocker (or the same
+  failing verification summary / unreduced material-issue count) pause the goal with
+  `stopReason: "stuck_loop"` so the coordinator asks the user how to proceed.
+- **Budgets and auto-continuation**: after each finished coordinator turn the plugin schedules a
+  delayed continuation prompt until the goal completes, pauses, or hits `max_auto_turns`,
+  `max_duration_seconds`, `max_cycles`, `max_prompt_failures`, or the no-progress guard.
+- **Compaction-proof session instructions**: a compact state block is kept in sync via
+  `ctx.session.instructions.entry` (key `goal-cycle`) while a goal is active, paused, or limited,
+  and removed once the goal is closed or cleared.
+- **Plan-mode protection**: goal cycles are not started, resumed, or auto-continued from restricted
+  agents (`plan` by default) unless `allow_goal_execution_from_plan` is enabled.
+- **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a live sidebar status block and
+  command palette entries.
+
+## Install and configure
+
+```sh
+npm install opencode-goal-cycle-plugin
+```
+
+Register the plugin in `opencode.json(c)` with the default options:
+
+```jsonc
+{
+  "plugins": ["opencode-goal-cycle-plugin"]
+}
+```
+
+To configure options, pass a single object entry for the package:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-goal-cycle-plugin",
+      "options": {
+        "max_auto_turns": 25
+      }
+    }
+  ]
+}
+```
+
+The package exports four entrypoints: `.` / `./server` (server plugin), `./tui` (TUI plugin), and
+`./rpc` (the RPC contract for other plugins and clients).
+
+### Peer dependencies
+
+The TUI part renders with `@opentui/core`, `@opentui/solid`, and `solid-js`. They are optional peer
+dependencies: a server-only install still works, and OpenCode provides them at runtime inside the
+TUI.
+
+## Usage
+
+### Commands
+
+| Command | Behavior |
+| --- | --- |
+| `/goal-cycle` | Show the current goal-cycle status. |
+| `/goal-cycle <objective>` | Start a new goal cycle and send the coordinator workflow prompt. Rejected while an open goal exists (use `replace`, `edit`, or `clear`). |
+| `/goal-cycle edit <objective>` | Update the objective and reset plan approval (phase returns to `planning`). |
+| `/goal-cycle replace <objective>` | Archive/cancel the current goal and start a new one. |
+| `/goal-cycle history` | Show the current goal and archived goal cycles (newest first). |
+| `/goal-cycle pause` | Pause the goal immediately (`stopReason: "user_paused"`). |
+| `/goal-cycle resume` | Resume a paused, interrupted, or limited goal and send a continuation prompt. Refuses goals closed as `complete`, `unmet`, or stopped. |
+| `/goal-cycle stop` / `cancel` | Cancel the goal terminally (`status: "cancelled"`). |
+| `/goal-cycle clear` / `off` / `reset` / `none` | Archive the goal, clear active state, and remove the session instruction entry. |
+| `/goal-cycle help` | Show the command reference. |
+| `/pause_goal_cycle`, `/resume_goal_cycle` | Standalone pause/resume commands. |
+
+The first word of the argument text selects a subcommand. To start a goal whose first word is a
+subcommand name (for example `resume the migration`), use `/goal-cycle replace resume the migration`.
+
+### Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `get_goal_cycle` | Read the full goal state (status, phase, cycle, plan, models, implementer sessions, latest cycle). |
+| `get_goal_cycle_history` | Read the current goal and archived goal cycles. |
+| `set_goal_cycle` | Create or update the goal: objective, implementer/reviewer models, `skipReview`, workflow phase. Changing the objective resets plan approval. |
+| `approve_goal_cycle_plan` | Record the user-approved plan (`criteria`, `verificationCommands`, `summary`) and move to phase `implementing`. Call only after explicit user approval. |
+| `record_goal_cycle` | Record one cycle: `summary`, `checksPassed`, `verificationSummary`, `materialIssues`, `blockers`, `implementerSessions`, optional `cycle`. Triggers the stuck-loop pause when applicable. |
+| `update_goal_cycle_status` | `action: "pause"` (default reason `awaiting_user`), `action: "resume"`, and/or a `phase` update. Resuming from a restricted agent (`plan`) is refused unless `allow_goal_execution_from_plan` is true. |
+| `complete_goal_cycle` | Close the goal: `status: "complete"` with `evidence` (exit gate enforced) or `status: "unmet"` with a `blocker`. |
+| `stop_goal_cycle` | Cancel the goal terminally. |
+| `clear_goal_cycle` | Archive and clear the active goal. |
+
+### Agents
+
+On startup the plugin registers two subagents if they are not already defined (existing definitions
+are never overwritten):
+
+- `implementer` — `mode: "subagent"`, description "Scoped code implementation and focused tests",
+  denies the `subagent` permission.
+- `reviewer` — `mode: "subagent"`, description "Independent read-only code review", denies `edit`,
+  `shell`, and `subagent`.
+
+### Exit gate
+
+`complete_goal_cycle` with `status: "complete"` requires all of the following:
+
+1. The plan was approved with `approve_goal_cycle_plan`.
+2. At least one cycle has been recorded (`cycle >= 1`).
+3. The latest recorded cycle has `checksPassed === true`.
+4. Either `skipReview` is true or the latest cycle has `materialIssues === 0`.
+5. A non-empty `evidence` string is provided.
+
+If any condition fails, the tool rejects with a numbered list of every unmet condition. `status:
+"unmet"` requires a non-empty `blocker`.
+
+### Stuck-loop guardrail
+
+When `record_goal_cycle` records a cycle whose issue persists from the previous cycle without
+meaningful reduction:
+
+- the same normalized blocker set (case/punctuation-insensitive) with a non-decreasing
+  `materialIssues` count, or
+- the same normalized `verificationSummary` on two failed check cycles, or
+- an unreduced non-zero `materialIssues` count on two passing check cycles,
+
+the goal is marked `stuckDetected: true`, paused with `stopReason: "stuck_loop"`, and the tool
+response tells the coordinator to ask the user how to proceed.
+
+### Lifecycle, budgets, and auto-continuation
+
+- `session.execution.succeeded` → when the goal is `active`, `auto_continue` is enabled, the plan is
+  approved, the phase is `implementing`, `verifying`, or `reviewing`, and the session is not in a
+  restricted agent, the plugin schedules a continuation prompt after
+  `min_continue_interval_seconds`.
+- Before scheduling it accounts for progress: a finished turn with no goal change since the last
+  continuation increments `noProgressTurns`; reaching `max_no_progress_turns` pauses with
+  `stopReason: "no_progress"` and a wrap-up prompt.
+- Reaching `max_auto_turns`, `max_duration_seconds` (measured from the last resume), or
+  `max_cycles` without a passing exit gate sets `status: "budgetLimited"` with a wrap-up prompt.
+- `session.execution.failed` with a usage/rate-limit error (HTTP 429 or a matching message) sets
+  `status: "usageLimited"` and stops auto-continuation.
+- `session.execution.interrupted` with reason `user` cancels the goal with
+  `stopReason: "interrupted"` while keeping its phase; `/goal-cycle resume` reopens it. `shutdown`
+  and `inactivity` pause the goal; `superseded` leaves it active.
+- `session.retry.scheduled` and `session.execution.started` cancel pending continuation timers.
+- `session.deleted` clears timers and all storage keys for the session.
+
+## TUI
+
+The TUI plugin (`./tui`):
+
+- Appends a compact **Goal Cycle** block to the `sidebar.content` slot while a session has an
+  active, paused, limited, or recently closed goal (closed goals stay visible for 5 minutes). It
+  shows the status badge, phase, cycle counter, auto-turns, live elapsed time, selected models, and
+  the latest cycle summary / stop reason / objective.
+- Adds command palette entries: **Goal Cycle: Status**, **Goal Cycle: Pause**, **Goal Cycle: Resume**,
+  **Goal Cycle: History**, **Goal Cycle: Clear**.
+
+## RPC
+
+`opencode-goal-cycle-plugin/rpc` exports `GoalCycleRpc`, an `Rpc.define` contract with JSON Schema
+payloads (no extra runtime dependencies), `id: "goal-cycle"`:
+
+| Method | Input | Output |
+| --- | --- | --- |
+| `get` | `{ sessionID }` | `{ goal: GoalCycleState \| null }` |
+| `history` | `{ sessionID }` | `{ current: GoalCycleState \| null, archived: GoalCycleArchiveEntry[] }` |
+| `pause` | `{ sessionID, reason? }` | `{ goal: GoalCycleState \| null }` |
+| `resume` | `{ sessionID }` | `{ goal: GoalCycleState \| null, error?: string }` |
+| `stop` | `{ sessionID, reason? }` | `{ goal: GoalCycleState \| null }` |
+| `clear` | `{ sessionID }` | `{ cleared: boolean }` |
+
+Event: `updated` with `{ sessionID, goal }`, emitted on every state change (and with `goal: null`
+when cleared or deleted).
+
+## Options
+
+All options are read from `ctx.options`:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `auto_continue` | `true` | Schedule continuation prompts after finished coordinator turns. |
+| `max_auto_turns` | `25` | Maximum automatic continuation prompts per active stretch (`null` for unlimited). |
+| `max_cycles` | `null` | Optional cycle cap; no fixed cap by default. |
+| `min_continue_interval_seconds` | `3` | Delay before a scheduled continuation prompt is sent. |
+| `max_duration_seconds` | `null` | Optional wall-clock budget measured from the last resume (`null` for unlimited). |
+| `max_no_progress_turns` | `2` | Consecutive continuation turns without goal changes before pausing (`no_progress`). |
+| `max_prompt_failures` | `3` | Failed continuation prompt deliveries before pausing (`continuation_failed`). |
+| `restricted_agents` | `["plan"]` | Agents that may not start, resume, or auto-continue goals. |
+| `allow_goal_execution_from_plan` | `false` | Allow goal execution from restricted agents. |
+| `register_command` | `true` | Register `/goal-cycle`, `/pause_goal_cycle`, and `/resume_goal_cycle`. |
+| `command_name` | `"goal-cycle"` | Name of the main slash command. |
+| `default_implementers` | `[]` | Default implementer models for new goals. |
+| `default_reviewers` | `[]` | Default reviewer models for new goals. |
+| `max_objective_chars` | `100000` | Maximum objective length. |
+
+## Development
+
+Requires Node.js >= 22.13.0 and npm. `bun` is not required.
+
+```sh
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm pack --dry-run
+python3 -m py_compile .github/scripts/release.py
+```
+
+- `src/types.ts` — domain types, options parsing, `GoalCycleError`.
+- `src/state.ts` — pure, storage-injectable state machine (lifecycle, exit gate, stuck-loop
+  detection, budgets, archiving, continuation evaluation).
+- `src/prompts.ts` — coordinator workflow prompt, session instruction block, continuation and
+  wrap-up prompts.
+- `src/view.ts` — sidebar view model and status/history report formatting.
+- `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
+- `src/validate.ts` — tool input coercion helpers.
+- `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
+- `src/tui.ts` — TUI plugin: RPC state controller, sidebar slot, command palette entries.
+
+`npm test` runs the TypeScript tests directly with Node's native type stripping and
+`node:test`. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch, commit, and release conventions.
+
+## License
+
+[MIT](LICENSE)

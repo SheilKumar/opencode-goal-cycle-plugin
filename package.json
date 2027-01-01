@@ -1,0 +1,86 @@
+{
+  "name": "opencode-goal-cycle-plugin",
+  "version": "0.1.0",
+  "description": "Goal-driven implement/verify/review/fix cycles for OpenCode V2 with durable state, an enforced exit gate, budgets, and a TUI sidebar.",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "goal",
+    "agent",
+    "workflow",
+    "review"
+  ],
+  "type": "module",
+  "license": "MIT",
+  "author": "SheilKumar",
+  "homepage": "https://github.com/SheilKumar/opencode-goal-cycle-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/SheilKumar/opencode-goal-cycle-plugin/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SheilKumar/opencode-goal-cycle-plugin"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./server": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./tui": {
+      "types": "./dist/tui.d.ts",
+      "import": "./dist/tui.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test"
+  },
+  "dependencies": {
+    "@opencode/plugin": "^2.7.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": {
+      "optional": true
+    },
+    "@opentui/solid": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@opentui/core": "^0.9.19",
+    "@opentui/solid": "^0.9.19",
+    "@types/node": "^26.6.12",
+    "effect": "4.1.0",
+    "solid-js": "^1.9.21",
+    "typescript": "^5.9.3"
+  }
+}
