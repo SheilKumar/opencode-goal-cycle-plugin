@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+- Add Desktop composer pill and detail popover
+
 ## [0.3.0] - 2027-01-01
 
 ### Added
@@ -58,7 +63,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.3.0...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v0.4.0...main
+[0.4.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.2.0
 [0.1.3]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v0.1.3
