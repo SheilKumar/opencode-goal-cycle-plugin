@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.1.0] - 2027-01-02
+
+### Added
+- Add official mobile Goal UI compatibility (#28)
+
 ### Added
 - Official OpenCode Mobile (anomalyco iOS/Android) native Goal UI compatibility: register the
   `opencode.goal` RPC (`get`) and `rpc.opencode.goal.changed` event bridge mapping goal-cycle state
@@ -183,7 +188,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 - Add release automation (`release.py`, CI, release workflow with GitHub release, npm Trusted
   Publishing, and develop back-merge).
 
-[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.0.3...main
+[Unreleased]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/compare/v1.1.0...main
+[1.1.0]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.1.0
 [1.0.3]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.3
 [1.0.2]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.2
 [1.0.1]: https://github.com/SheilKumar/opencode-goal-cycle-plugin/releases/tag/v1.0.1
