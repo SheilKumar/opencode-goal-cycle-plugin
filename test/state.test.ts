@@ -114,6 +114,7 @@ describe("parseGoalCycleOptions", () => {
     assert.equal(DEFAULT_GOAL_CYCLE_OPTIONS.allowGoalExecutionFromPlan, false);
     assert.equal(DEFAULT_GOAL_CYCLE_OPTIONS.registerCommand, true);
     assert.equal(DEFAULT_GOAL_CYCLE_OPTIONS.commandName, "goal-cycle");
+    assert.equal(DEFAULT_GOAL_CYCLE_OPTIONS.mobileGoalCompat, true);
     assert.deepEqual(DEFAULT_GOAL_CYCLE_OPTIONS.defaultImplementers, []);
     assert.deepEqual(DEFAULT_GOAL_CYCLE_OPTIONS.defaultReviewers, []);
     assert.equal(DEFAULT_GOAL_CYCLE_OPTIONS.maxObjectiveChars, 100_000);
@@ -132,6 +133,7 @@ describe("parseGoalCycleOptions", () => {
       allow_goal_execution_from_plan: true,
       register_command: false,
       command_name: "goal",
+      mobile_goal_compat: false,
       default_implementers: ["anthropic/claude-sonnet-5-5"],
       default_reviewers: ["openai/gpt-6"],
       max_objective_chars: 500,
@@ -147,6 +149,7 @@ describe("parseGoalCycleOptions", () => {
     assert.equal(parsed.allowGoalExecutionFromPlan, true);
     assert.equal(parsed.registerCommand, false);
     assert.equal(parsed.commandName, "goal");
+    assert.equal(parsed.mobileGoalCompat, false);
     assert.deepEqual(parsed.defaultImplementers, ["anthropic/claude-sonnet-5-5"]);
     assert.deepEqual(parsed.defaultReviewers, ["openai/gpt-6"]);
     assert.equal(parsed.maxObjectiveChars, 500);
@@ -163,6 +166,7 @@ describe("parseGoalCycleOptions", () => {
       command_name: "bad name!",
       max_objective_chars: 0,
       restricted_agents: "plan",
+      mobile_goal_compat: "no",
     });
     assert.equal(parsed.autoContinue, true);
     assert.equal(parsed.maxAutoTurns, null);
@@ -171,6 +175,7 @@ describe("parseGoalCycleOptions", () => {
     assert.equal(parsed.minContinueIntervalSeconds, 3);
     assert.equal(parsed.maxNoProgressTurns, 2);
     assert.equal(parsed.commandName, "goal-cycle");
+    assert.equal(parsed.mobileGoalCompat, true);
     assert.equal(parsed.maxObjectiveChars, 100_000);
     assert.deepEqual(parsed.restrictedAgents, ["plan"]);
   });

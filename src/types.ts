@@ -120,6 +120,8 @@ export interface GoalCycleOptions {
   allowGoalExecutionFromPlan: boolean;
   registerCommand: boolean;
   commandName: string;
+  /** Expose the official OpenCode Mobile Goal UI compatibility bridge (`opencode.goal` RPC/event + `/goal` override). */
+  mobileGoalCompat: boolean;
   defaultImplementers: string[];
   defaultReviewers: string[];
   maxObjectiveChars: number;
@@ -137,6 +139,7 @@ export const DEFAULT_GOAL_CYCLE_OPTIONS: Readonly<GoalCycleOptions> = Object.fre
   allowGoalExecutionFromPlan: false,
   registerCommand: true,
   commandName: "goal-cycle",
+  mobileGoalCompat: true,
   defaultImplementers: [],
   defaultReviewers: [],
   maxObjectiveChars: 100_000,
@@ -196,6 +199,7 @@ export function parseGoalCycleOptions(raw: Readonly<Record<string, unknown>> | u
     ),
     registerCommand: readBoolean(source.register_command, defaults.registerCommand),
     commandName: readCommandName(source.command_name, defaults.commandName),
+    mobileGoalCompat: readBoolean(source.mobile_goal_compat, defaults.mobileGoalCompat),
     defaultImplementers: readStringArray(source.default_implementers, defaults.defaultImplementers),
     defaultReviewers: readStringArray(source.default_reviewers, defaults.defaultReviewers),
     maxObjectiveChars: readAtLeastOneInteger(source.max_objective_chars, defaults.maxObjectiveChars),

@@ -9,6 +9,7 @@ import type { RpcRegistration } from "@opencode/plugin/promise/rpc";
 import type { ToolContext } from "@opencode/plugin/promise/tool";
 
 import { KeyedLock } from "./lock.ts";
+import { MOBILE_GOAL_USAGE, MobileGoalRpc, parseMobileGoalPrompt, toMobileGoal } from "./mobile-goal.ts";
 import {
   formatContinuationPrompt,
   formatCoordinatorInstructions,
@@ -387,6 +388,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   const sessionLock = new KeyedLock();
   const registrations: Disposable[] = [];
   let rpcRegistration: RpcRegistration<typeof GoalCycleRpc> | null = null;
+  let mobileRpcRegistration: RpcRegistration<typeof MobileGoalRpc> | null = null;
 
   function withSessionLock<T>(sessionID: string, fn: () => Promise<T>): Promise<T> {
     return sessionLock.run(sessionID, fn);
@@ -423,6 +425,15 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     }
   }
 
+  async function emitMobileChanged(sessionID: string, goal: GoalCycleState | null): Promise<void> {
+    if (!mobileRpcRegistration) return;
+    try {
+      await mobileRpcRegistration.events.emit("changed", { sessionID, goal: toMobileGoal(goal) });
+    } catch {
+      // The mobile compatibility event bus is best effort; state is already persisted.
+    }
+  }
+
   function instructionsEntry(): InstructionsEntryApi | undefined {
     const session = ctx.session as unknown as { instructions?: { entry?: InstructionsEntryApi } };
     return session.instructions?.entry;
@@ -444,10 +455,14 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
     }
   }
 
-  /** Sync session instructions and publish the RPC `updated` event after every state change. */
+  /**
+   * Sync session instructions and publish both the goal-cycle `updated` event
+   * and (when enabled) the mobile compatibility `changed` event after every state change.
+   */
   async function publish(sessionID: string, goal: GoalCycleState | null): Promise<void> {
     await syncInstructions(sessionID, goal);
     await emitUpdated(sessionID, goal);
+    await emitMobileChanged(sessionID, goal);
   }
 
   function normalizeAgent(agent: unknown): string | undefined {
@@ -764,6 +779,7 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       tracked.delete(sessionID);
       await clearSessionStorage(storage, sessionID);
       await emitUpdated(sessionID, null);
+      await emitMobileChanged(sessionID, null);
     });
   }
 
@@ -1151,6 +1167,87 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
       invocation,
       formatCoordinatorInstructions(outcome.goal.objective, { commandName: options.commandName, goal: outcome.goal }),
     );
+  }
+
+  // -- mobile Goal UI compatibility command (`/goal`) -----------------------
+
+  async function mobileGoalUsageError(sessionID: string): Promise<Error> {
+    const goal = await withSessionLock(sessionID, () => loadGoal(storage, sessionID));
+    const lines: string[] = [];
+    if (goal) {
+      lines.push(`Goal ${goal.status}: ${truncateLine(goal.objective, 200)}`);
+      const mapped = toMobileGoal(goal);
+      if (mapped?.reason) lines.push(mapped.reason);
+    }
+    lines.push(MOBILE_GOAL_USAGE);
+    return new Error(lines.join("\n"));
+  }
+
+  async function mobilePause(sessionID: string): Promise<void> {
+    await withSessionLock(sessionID, async () => {
+      const existing = await loadGoal(storage, sessionID);
+      if (!existing || existing.status !== "active") {
+        throw new Error("No active goal to pause.");
+      }
+      const result = await pauseGoalCycle(storage, {
+        sessionID,
+        reason: "user_paused",
+        options,
+        now: clock(),
+      });
+      cancelTimer(sessionID);
+      if (!result.goal) throw new Error("No active goal to pause.");
+      await publish(sessionID, result.goal);
+    });
+  }
+
+  async function mobileResume(sessionID: string): Promise<void> {
+    const agent = await resolveAgent(sessionID);
+    await withSessionLock(sessionID, async () => {
+      if (isRestrictedAgent(agent)) {
+        throw new Error(restrictedAgentMessage(agent ?? "plan"));
+      }
+      const existing = await loadGoal(storage, sessionID);
+      if (!existing || existing.status === "active" || !isResumableGoal(existing)) {
+        throw new Error("No paused goal to resume.");
+      }
+      const goal = await resumeGoalCycle(storage, { sessionID, options, now: clock() });
+      cancelTimer(sessionID);
+      await publish(sessionID, goal);
+      if (goal.plan.approved && isContinuablePhase(goal.phase)) {
+        scheduleContinuation(sessionID, 0);
+      }
+    });
+  }
+
+  async function mobileClear(sessionID: string): Promise<void> {
+    await withSessionLock(sessionID, async () => {
+      const existing = await loadGoal(storage, sessionID);
+      if (!existing) throw new Error("No goal is set.");
+      await clearGoalCycle(storage, { sessionID, now: clock() });
+      cancelTimer(sessionID);
+      await publish(sessionID, null);
+    });
+  }
+
+  async function handleMobileGoalCommand(invocation: CommandInvocation): Promise<void> {
+    const sessionID = invocation.sessionID;
+    const text = parseMobileGoalPrompt(invocation.prompt?.text);
+    const subcommand = text.toLowerCase();
+    if (!text) throw await mobileGoalUsageError(sessionID);
+    if (subcommand === "pause") {
+      await mobilePause(sessionID);
+      return;
+    }
+    if (subcommand === "resume") {
+      await mobileResume(sessionID);
+      return;
+    }
+    if (subcommand === "clear") {
+      await mobileClear(sessionID);
+      return;
+    }
+    await startFromCommand(invocation, text, false);
   }
 
   async function handleGoalCycleCommand(invocation: CommandInvocation): Promise<void> {
@@ -1913,6 +2010,16 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
   });
   track(rpcRegistration);
 
+  if (options.mobileGoalCompat) {
+    mobileRpcRegistration = await ctx.rpc.register(MobileGoalRpc, {
+      get: async (input) => {
+        const { sessionID } = input as { sessionID: string };
+        return withSessionLock(sessionID, async () => toMobileGoal(await loadGoal(storage, sessionID)));
+      },
+    });
+    track(mobileRpcRegistration);
+  }
+
   // -- agents & commands -----------------------------------------------------
 
   const agentRegistration = await ctx.agent.transform((editor) => {
@@ -1943,6 +2050,15 @@ export async function setup(ctx: ServerContext): Promise<() => Promise<void>> {
 
   if (options.registerCommand) {
     const commandRegistration = await ctx.command.transform((editor) => {
+      // `/goal` compatibility override for the official mobile Goal UI. When the main command is
+      // itself named `goal`, it already provides the richer goal-cycle command surface and wins.
+      if (options.mobileGoalCompat && options.commandName !== "goal") {
+        editor.add({
+          name: "goal",
+          description: "Follow a goal-cycle to completion [pause|resume|clear]",
+          execute: (invocation) => handleMobileGoalCommand(invocation),
+        });
+      }
       editor.add({
         name: options.commandName,
         description:

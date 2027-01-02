@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Official OpenCode Mobile (anomalyco iOS/Android) native Goal UI compatibility: register the
+  `opencode.goal` RPC (`get`) and `rpc.opencode.goal.changed` event bridge mapping goal-cycle state
+  to upstream `Goal.State`, override `/goal` for `pause`/`resume`/`clear` (and `/goal <objective>`
+  to start a goal cycle), and add the `mobile_goal_compat` option (default `true`).
+
 ## [1.0.3] - 2027-01-01
 
 ### Fixed
