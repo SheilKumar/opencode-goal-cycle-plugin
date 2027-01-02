@@ -233,7 +233,7 @@ describe("plugin registration", () => {
 
   it("registers the goal-cycle command, tools, and RPC", async () => {
     const server = await boot();
-    assert.deepEqual([...server.mock.commands.keys()], ["goal-cycle"]);
+    assert.deepEqual([...server.mock.commands.keys()].sort(), ["goal", "goal-cycle"]);
     assert.deepEqual(
       [...server.mock.tools.keys()].sort(),
       [
@@ -277,7 +277,7 @@ describe("plugin registration", () => {
     await server.cleanup();
     cleanups.pop();
     assert.equal(server.mock.bus.closedCount, 1);
-    assert.deepEqual(server.mock.disposed.sort(), ["agent", "command", "rpc", "session.hook", "tool"]);
+    assert.deepEqual(server.mock.disposed.sort(), ["agent", "command", "rpc", "rpc", "session.hook", "tool"]);
     await wait(80);
     assert.equal(server.mock.synthetics.length, 0);
   });
