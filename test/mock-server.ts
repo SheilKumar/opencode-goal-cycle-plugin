@@ -30,6 +30,17 @@ export type MockIdleBackground = {
 type StreamEvent = { type: string; data: Record<string, unknown> };
 type RpcHandler = (input: unknown, context: { signal: AbortSignal; error: (...args: unknown[]) => never }) => Promise<unknown>;
 
+export interface MockRpcRegistration {
+  definition: any;
+  handlers: Record<string, RpcHandler> | null;
+}
+
+export interface MockRpcEvent {
+  rpcID: string;
+  name: string;
+  data: any;
+}
+
 interface StreamWaiter {
   resolve: (result: IteratorResult<StreamEvent>) => void;
 }
@@ -127,10 +138,17 @@ export interface MockServer {
   agents: Map<string, any>;
   commands: Map<string, any>;
   tools: Map<string, any>;
+  /** Legacy primary (`goal-cycle`) definition/handlers kept for existing tests. */
   rpcDefinition: any;
   rpcHandlers: Record<string, RpcHandler> | null;
-  rpcEvents: Array<{ name: string; data: any }>;
+  /** All RPC registrations keyed by RPC id (last registration wins, like the host registry). */
+  rpcRegistrations: Map<string, MockRpcRegistration>;
+  /** All RPC event emits with their RPC id + event name. */
+  rpcEvents: MockRpcEvent[];
+  /** Legacy `goal-cycle` event emits (`{ name, data }`) kept for existing tests. */
   rpcEmits: Array<{ name: string; data: any }>;
+  /** When set, every RPC event emit rejects (to test best-effort event publishing). */
+  rpcEmitError: Error | null;
   prompts: MockPromptCall[];
   synthetics: MockSyntheticCall[];
   promptError: Error | null;
@@ -181,8 +199,10 @@ export function createMockServer(): MockServer {
     tools: new Map(),
     rpcDefinition: null,
     rpcHandlers: null,
+    rpcRegistrations: new Map(),
     rpcEvents: [],
     rpcEmits: [],
+    rpcEmitError: null,
     prompts: [],
     synthetics: [],
     promptError: null,
@@ -263,15 +283,23 @@ export function createMockServer(): MockServer {
     },
     rpc: {
       register: async (definition: any, handlers: Record<string, RpcHandler>) => {
-        mock.rpcDefinition = definition;
-        mock.rpcHandlers = handlers;
+        mock.rpcRegistrations.set(definition.id, { definition, handlers });
+        if (!mock.rpcDefinition || definition.id === "goal-cycle") {
+          mock.rpcDefinition = definition;
+          mock.rpcHandlers = handlers;
+        }
         return {
           events: {
             emit: async (name: string, data: any) => {
-              mock.rpcEmits.push({ name, data });
+              if (mock.rpcEmitError) throw mock.rpcEmitError;
+              mock.rpcEvents.push({ rpcID: definition.id, name, data });
+              if (definition.id === "goal-cycle") {
+                mock.rpcEmits.push({ name, data });
+              }
             },
           },
           dispose: async () => {
+            mock.rpcRegistrations.delete(definition.id);
             mock.disposed.push("rpc");
           },
         };
@@ -346,7 +374,10 @@ export interface RunningServer {
     input: unknown,
     callContext?: { sessionID?: string; agent?: string },
   ) => Promise<{ content?: unknown; metadata?: Record<string, unknown> }>;
-  callRpc: (method: string, input: unknown) => Promise<any>;
+  callRpc: {
+    (method: string, input: unknown): Promise<any>;
+    (rpcID: string, method: string, input: unknown): Promise<any>;
+  };
   currentGoal: (sessionID: string) => Promise<GoalCycleState | null>;
   instructionsText: (sessionID: string) => string | undefined;
 }
@@ -405,9 +436,23 @@ export async function startServer(options: Record<string, unknown> = {}): Promis
     });
   };
 
-  const callRpc = async (method: string, input: unknown): Promise<any> => {
-    const handler = mock.rpcHandlers?.[method];
-    if (!handler) throw new Error(`RPC method not registered: ${method}`);
+  const callRpc = async (...args: unknown[]): Promise<any> => {
+    let rpcID = "goal-cycle";
+    let method: string;
+    let input: unknown;
+    if (args.length >= 3) {
+      rpcID = String(args[0]);
+      method = String(args[1]);
+      input = args[2];
+    } else {
+      method = String(args[0]);
+      input = args[1];
+    }
+    const registration = mock.rpcRegistrations.get(rpcID);
+    const handlers =
+      registration?.handlers ?? (rpcID === "goal-cycle" ? mock.rpcHandlers : null);
+    const handler = handlers?.[method];
+    if (!handler) throw new Error(`RPC method not registered: ${rpcID}/${method}`);
     return handler(input, {
       signal: new AbortController().signal,
       error: () => {

@@ -32,6 +32,10 @@ It ports the `/goal-cycle` workflow into durable plugin state with:
 - **Typed RPC contract** (`goal-cycle`) and a **TUI plugin** with a compact prompt-footer status
   pill (click for a detail dialog with pause/resume/clear), a live sidebar status block, and
   command palette entries.
+- **Official OpenCode Mobile Goal UI compatibility** (enabled by default): the server plugin
+  registers the `opencode.goal` RPC (`get` + `rpc.opencode.goal.changed`) and overrides `/goal`
+  for `pause`/`resume`/`clear`, so the native Goal pill/panel in the anomalyco iOS and Android
+  apps works with goal-cycle state without any phone update.
 
 ## Install and configure
 
@@ -90,6 +94,7 @@ TUI.
 | `/goal-cycle stop` / `cancel` | Cancel the goal terminally (`status: "cancelled"`). |
 | `/goal-cycle clear` / `off` / `reset` / `none` | Close any open goal as `cancelled` with `stopReason: "cleared"` (already-closed goals keep their final status), archive it, clear active state, and remove the session instruction entry. |
 | `/goal-cycle help` | Show the command reference. |
+| `/goal` (mobile compatibility override) | Overrides the built-in `/goal` command when `mobile_goal_compat` and `register_command` are enabled: `pause`, `resume`, and `clear` act directly on goal-cycle state without sending a model prompt; any other text starts a goal cycle like `/goal-cycle <objective>`. If `command_name` is `goal`, the main goal-cycle command takes precedence. |
 
 The first word of the argument text selects a subcommand. To start a goal whose first word is a
 subcommand name (for example `resume the migration`), use `/goal-cycle replace resume the migration`.
@@ -112,6 +117,64 @@ still collected through the `question` tool. Model flags may be repeated; quoted
 `skipReview` (or `--skip-review`) can only be enabled before any implementation cycle is recorded:
 once `cycle >= 1`, enabling it is rejected so unresolved review findings cannot be bypassed after
 the fact. Disabling `skipReview` is always allowed.
+
+### Official OpenCode Mobile (Goal UI compatibility)
+
+The native Goal UI in the official OpenCode Mobile apps (anomalyco iOS/Android) speaks server RPC
+id `opencode.goal`: it reads method `get` and listens for `rpc.opencode.goal.changed`, and its
+Pause/Resume/Clear buttons send the `/goal` command with text `pause`, `resume`, or `clear`.
+
+No phone update is needed: the plugin runs on the server, and when `mobile_goal_compat` is enabled
+(default) and an external server plugin registration wins the host's RPC/command registry, the
+plugin registers the `opencode.goal` RPC and event bridge plus a `/goal` command override. The
+mobile app simply connects to that server.
+
+State mapping (the RPC `get` returns the mapped state directly, or `null`; events carry
+`{ sessionID, goal }` with the same mapped state or `null`):
+
+| goal-cycle state | mobile `Goal.State.status` | mobile `reason` |
+| --- | --- | --- |
+| `active` | `active` | `Phase: <phase>` or `Phase: <phase> · Cycle N` (when `cycle > 0`) |
+| `paused` | `paused` | `Paused (<stopReason>)` (or `Paused`) |
+| `budgetLimited` | `paused` | `Budget limited (<stopReason>)` |
+| `usageLimited` | `paused` | `Usage limited (<stopReason>)` |
+| `cancelled` with `stopReason: "interrupted"` | `paused` | `Interrupted (can be resumed)` |
+| `complete` | `complete` | completion evidence (truncated to 240 chars) or `Cycle N` |
+| `unmet` | `paused` | `Unmet: <blocker>` so the mobile UI does not claim the goal was reached |
+| other `cancelled` (terminal) | `null` (no goal) | — |
+
+Other `Goal.State` fields map as: `id` = goal id, `objective` = goal objective, `rounds` =
+`autoTurns` (continuations in the current active stretch, matching upstream's continuation count),
+`maxRounds` = `max_auto_turns` (`0` when unlimited), `boot` = `"goal-cycle"`, `stalls` =
+`noProgressTurns` when positive, and `updatedAt` = goal `updatedAt`. The plugin emits the compat
+`changed` event (best-effort; event failures never break state transitions) on every state change,
+including `goal: null` on clear and session delete.
+
+The `/goal` override (registered when both `mobile_goal_compat` and `register_command` are true):
+
+- `/goal pause` pauses an `active` goal (`reason: "user_paused"`), or fails with
+  `No active goal to pause.`
+- `/goal resume` resumes a paused/limited/interrupted goal (enforcing the restricted-agent rule,
+  and scheduling continuation when the plan is approved in an implementation phase), or fails with
+  `No paused goal to resume.`
+- `/goal clear` clears any current goal, or fails with `No goal is set.`
+- `/goal` with empty text fails with the current status and
+  `Usage: /goal <objective> | pause | resume | clear`.
+- `/goal <objective>` starts a goal cycle through the normal start flow (same as
+  `/goal-cycle <objective>`).
+- Pause/resume/clear never send a model prompt, and invalid states reject the command so the mobile
+  app shows the failure. `/goal-cycle` remains the canonical, full-featured command.
+
+Set `"mobile_goal_compat": false` to disable both the `opencode.goal` RPC/event bridge and the
+`/goal` override (`register_command: false` also skips `/goal` while keeping the RPC/event bridge).
+If you rely exclusively on goal-cycle and want to avoid the built-in goal plugin's own `/goal`
+handler and RPC registration entirely, disable it in `plugins` config:
+
+```jsonc
+{
+  "plugins": ["opencode-goal-cycle-plugin", "-opencode.goal"]
+}
+```
 
 ### Workflow stages
 
@@ -302,6 +365,11 @@ payloads (no extra runtime dependencies), `id: "goal-cycle"`:
 Event: `updated` with `{ sessionID, goal }`, emitted on every state change (and with `goal: null`
 when cleared or deleted).
 
+When `mobile_goal_compat` is enabled (default), the server also registers the compatibility
+contract `opencode.goal`: method `get` (`{ sessionID }` -> mapped `Goal.State | null`) and event
+`changed` (`{ sessionID, goal }`) for the official OpenCode Mobile Goal UI. See
+[Official OpenCode Mobile (Goal UI compatibility)](#official-opencode-mobile-goal-ui-compatibility).
+
 ## Options
 
 All options are read from `ctx.options`:
@@ -317,8 +385,9 @@ All options are read from `ctx.options`:
 | `max_prompt_failures` | `3` | Failed continuation prompt deliveries before pausing (`continuation_failed`). |
 | `restricted_agents` | `["plan"]` | Agents that may not start, resume, approve a plan, enter implementation phases, or auto-continue goals. |
 | `allow_goal_execution_from_plan` | `false` | Allow goal execution from restricted agents. |
-| `register_command` | `true` | Register the `/goal-cycle` slash command. |
+| `register_command` | `true` | Register the `/goal-cycle` slash command (and the `/goal` mobile compatibility override when `mobile_goal_compat` is enabled). |
 | `command_name` | `"goal-cycle"` | Name of the main slash command. |
+| `mobile_goal_compat` | `true` | Register the `opencode.goal` RPC/event bridge for the official mobile Goal UI and override `/goal` (the `/goal` override also requires `register_command`). |
 | `default_implementers` | `[]` | Default implementer models for new goals. |
 | `default_reviewers` | `[]` | Default reviewer models for new goals. |
 | `max_objective_chars` | `100000` | Maximum objective length. |
@@ -344,6 +413,8 @@ python3 -m py_compile .github/scripts/release.py
 - `src/view.ts` — prompt-footer pill, detail-dialog, and sidebar view models plus status/history
   report formatting; consumes the shared pure formatting helpers in `gui/shared.cjs`.
 - `src/rpc.ts` — `GoalCycleRpc` JSON Schema contract and client types.
+- `src/mobile-goal.ts` — official mobile Goal UI compatibility: `opencode.goal` RPC contract,
+  pure `Goal.State` mapping, `/goal` prompt parsing, and usage text.
 - `src/lock.ts` — dependency-free keyed async lock that serializes per-session mutations.
 - `src/validate.ts` — tool input coercion helpers.
 - `src/server.ts` — server plugin: agents, commands, tools, RPC handlers, event loop, timers.
